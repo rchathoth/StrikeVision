@@ -2,7 +2,14 @@
 name = "strikevision"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["av>=16", "numpy>=2", "pillow>=11", "pydantic>=2.10", "typer>=0.16"]
+dependencies = [
+    "av>=16",
+    "numpy>=2",
+    "opencv-python-headless>=4.10,<5",
+    "pillow>=11",
+    "pydantic>=2.10",
+    "typer>=0.16",
+]
 
 [project.scripts]
 strikevision = "strikevision.cli:app"

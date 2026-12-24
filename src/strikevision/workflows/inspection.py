@@ -4,9 +4,9 @@ from pathlib import Path
 
 import av
 
-from .ingestion.video import frames, video_stream
-from .schemas.video import VideoReport
-from .visualization.debug import debug_writer
+from ..ingestion.video import frames, video_stream
+from ..schemas.video import VideoReport
+from ..visualization.debug import debug_writer
 
 
 def inspect_video(

@@ -8,7 +8,7 @@ from typer.testing import CliRunner
 
 from strikevision.cli import app
 from strikevision.ingestion.video import read_frames
-from strikevision.pipeline import inspect_video
+from strikevision.workflows.inspection import inspect_video
 
 
 def clip(path, rate=60, ticks=(0, 1, 2, 3), rotation=0):

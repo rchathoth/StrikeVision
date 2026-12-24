@@ -340,20 +340,22 @@ strikevision/
 │   ├── detection/
 │   ├── calibration/
 │   ├── tracking/
-│   ├── segmentation/
+│   ├── shots/              # Shot event detection and segmentation
 │   ├── reconstruction/
 │   ├── analytics/
-│   ├── models/
 │   ├── schemas/
 │   ├── visualization/
-│   ├── pipeline.py
+│   ├── workflows/          # End-to-end orchestration
 │   └── cli.py
 ├── tests/
-├── benchmarks/
-├── configs/
+├── docs/
+│   ├── architecture.md
+│   └── product.md
 ├── pyproject.toml
-└── Product.MD
+└── uv.lock
 ```
+
+This is the intended capability layout as components are implemented. The current tree is documented in `docs/architecture.md`; do not create empty folders for planned capabilities.
 
 ### Build order
 

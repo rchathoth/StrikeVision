@@ -114,7 +114,13 @@ uv run --with onnx==1.17.0 python -c 'from pathlib import Path; from benchmarks.
 
 Pass `--no-crops` to disable local retries. To use the original model, supply both `--size 640` and `--model debug/yolo11n.onnx`. Each JSON line includes the source index, timing, flags, track ID, crop attempt and a point. Three consecutive full-frame matches confirm a new track. The first two frames are buffered and released in order. Weak starts can be lost. The tracker follows only one hypothesis at a time.
 
-A constant-acceleration Kalman filter uses elapsed seconds, position and apparent size to associate candidates. A confirmed track can retry a missing or elongated proposal on a smaller window at 0.10 confidence. The source is `full`, `crop`, `predicted` or `missing`. Only the first two contain measurements. Predictions expire after 140 ms without an observation and can drift rapidly, especially near collisions. Missing or non-increasing timestamps break the track.
+A constant-acceleration Kalman filter uses elapsed seconds, position and apparent size to associate candidates. A confirmed track can retry a missing or elongated proposal on a smaller window at 0.10 confidence. Only `full` and `crop` points carry a YOLO observation. The tracker emits `missing` when it has no usable position. Predictions expire after 140 ms without an observation and can drift rapidly, especially near collisions. Missing or non-increasing timestamps break the track.
+
+Two optional refinements run by default after forward association. Neither feeds its results back into the detector or extends track lifetime.
+
+- `foreground` indicates a single plausible moving region near the forecast, found by subtracting a locally aligned grayscale reference. It is a motion cue and can confuse other moving objects with the ball. Use `--no-background` to disable it.
+- `bidirectional` indicates a time-weighted blend of forward and backward Kalman estimates. The reverse pass uses three to six subsequent detector observations. It leaves unbracketed or inconsistent forecasts as `predicted`. Use `--no-bidirectional` for forward-only processing.
+- Both refinements preserve the original forecast in `forward_center`. Neither supplies a diameter or detector score.
 
 For moving balls without a circle fit, `transverse_width_px` estimates width perpendicular to image velocity from paired edges. Keep it separate from `observation.diameter_px` until validation against known diameters. Avoid using it for physical depth or speed.
 
@@ -126,4 +132,8 @@ For moving balls without a circle fit, `transverse_width_px` estimates width per
 | Tracking without crops | 86 | 0 | 19 | 1.12 px |
 | Tracking with crops | 89 | 0 | 20 | 1.10 px |
 
-The crop recovered frames 67–69. Frames 89–91 were predicted with errors of 4.9, 16.8 and 47.6 px. This clip informed tuning. Evaluate on separate sessions before generalizing. To score a track JSONL with the same frame order and dimensions, run `.venv/bin/python benchmarks/evaluate_ball.py debug/free-kick-benchmark/track.jsonl`. The scorer excludes predictions from measured hits and reports prediction errors separately. Track JSONL does not contain a source checksum, so use only the labeled clip.
+The crop recovered frames 67–69. With crops disabled for comparison, backward tracking reduced mean prediction error on those three frames from 13.3 to 5.0 px. With crops enabled, the reverse pass left those observations unchanged.
+
+Forward predictions on frames 89–91 had errors of 4.9, 16.8 and 47.6 px. No later observations were available for reverse tracking. Background subtraction recovered foreground centers on frames 90 and 91 with errors of 2.3 and 1.8 px. Frame 89 remained a prediction. The scorer reports the 89 detector matches separately from 91 matches including foreground (`including_foreground`).
+
+This clip informed tuning. Evaluate on separate sessions before generalizing. To score a track JSONL with the same frame order and dimensions, run `.venv/bin/python benchmarks/evaluate_ball.py debug/free-kick-benchmark/track-refined.jsonl`. The scorer excludes predictions from measured hits and reports prediction errors separately. Track JSONL does not contain a source checksum, so use only the labeled clip.

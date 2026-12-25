@@ -49,3 +49,30 @@ def test_predictions_are_never_counted_as_observations():
     result = score_track(labels, frames)
     assert result["prediction_errors_px"] == {0: 0}
     assert result["tp"] == result["fn"] == 1
+
+
+def test_motion_and_interpolation_remain_distinct():
+    from evaluate_ball import score_track
+
+    labels = {
+        "frames": 2,
+        "width": 640,
+        "height": 480,
+        "ignore": [],
+        "centers": {"0": [5, 5], "1": [6, 6]},
+        "phases": {"all": [0, 1]},
+    }
+    frames = [
+        {
+            "frame_index": i,
+            "width": 640,
+            "height": 480,
+            "point": {"source": source, "center": [5, 5]},
+        }
+        for i, source in enumerate(("bidirectional", "foreground"))
+    ]
+    result = score_track(labels, frames)
+    assert result["tp"] == 0
+    assert result["including_foreground"]["tp"] == 1
+    assert result["prediction_errors_px"] == {0: 0}
+    assert result["foreground_errors_px"][1] == pytest.approx(2**0.5)

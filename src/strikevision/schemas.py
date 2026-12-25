@@ -94,7 +94,10 @@ class BallFrame(BaseModel):
 
 
 class TrackPoint(BaseModel):
-    source: Literal["full", "crop", "predicted", "missing"]
+    source: Literal[
+        "full", "crop", "foreground", "predicted", "bidirectional", "missing"
+    ]
+    forward_center: Point | None = None
     center: Point | None = None
     observation: BallCandidate | None = None
     transverse_width_px: float | None = Field(default=None, gt=0)

@@ -7,6 +7,7 @@ from multiprocessing import get_context
 import numpy as np
 
 from ..schemas import TrackedFrame, TrackPoint
+from ..tracking.backward import smooth_gaps
 from ..tracking.ball import CONFIRM_COUNT, BallTracker
 
 
@@ -35,16 +36,17 @@ def detect_crop(detector, rgb, box):
 
 @lru_cache(maxsize=1)
 def _setup(model, size, width, height):
+    from ..detection.background import Background
     from ..detection.ball import BallDetector
 
-    return BallDetector(model, size=size), BallTracker(width, height)
+    return BallDetector(model, size=size), BallTracker(width, height), Background()
 
 
-def _process(model, size, rgb, index, t, flags, crops):
+def _process(model, size, rgb, index, t, flags, crops, background):
     from ..detection.width import transverse_width
 
     h, w = rgb.shape[:2]
-    detector, tracker = _setup(model, size, w, h)
+    detector, tracker, scene = _setup(model, size, w, h)
     valid = "corrupt" not in flags
     candidates = detector.detect(rgb) if valid else []
 
@@ -56,6 +58,8 @@ def _process(model, size, rgb, index, t, flags, crops):
         point.transverse_width_px = transverse_width(
             rgb, point.observation, tracker.velocity
         )
+    if valid and background:
+        point = scene.update(rgb, tracker.track_id if tracker.active else None, point)
     return TrackedFrame(
         frame_index=index,
         timestamp_s=t,
@@ -93,7 +97,9 @@ def confirmed(rows):
         yield item
 
 
-def track_video(path, model, size=960, crops=True):
+def track_video(
+    path, model, size=960, crops=True, *, bidirectional=True, background=True
+):
     from ..ingestion.video import frames, open_video
 
     with (
@@ -106,7 +112,16 @@ def track_video(path, model, size=960, crops=True):
                 t = float(frame.timestamp) if frame.timestamp is not None else None
                 rgb = np.ascontiguousarray(frame.upright())
                 yield pool.submit(
-                    _process, model, size, rgb, frame.index, t, frame.flags, crops
+                    _process,
+                    model,
+                    size,
+                    rgb,
+                    frame.index,
+                    t,
+                    frame.flags,
+                    crops,
+                    background,
                 ).result()
 
-        yield from confirmed(results())
+        rows = confirmed(results())
+        yield from smooth_gaps(rows) if bidirectional else rows

@@ -115,6 +115,8 @@ def track_ball(
         int, typer.Option(help="Square input matching the model export.")
     ] = 960,
     crops: bool = True,
+    bidirectional: bool = True,
+    background: bool = True,
 ):
     """Track one ball with timestamped observations and short predictions."""
     import av
@@ -122,5 +124,12 @@ def track_ball(
     from .workflows.tracking import track_video
 
     with errors("Ball tracking", av.FFmpegError, RuntimeError):
-        for report in track_video(video, model, size, crops):
+        for report in track_video(
+            video,
+            model,
+            size,
+            crops,
+            bidirectional=bidirectional,
+            background=background,
+        ):
             typer.echo(report.model_dump_json())

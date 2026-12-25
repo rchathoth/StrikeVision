@@ -106,3 +106,81 @@ def test_transverse_width_with_directional_blur(vertical):
     assert transverse_width(image, ball, (0, 0)) is None
     assert transverse_width(np.zeros_like(image), ball, velocity) is None
     assert transverse_width(image, candidate(10, 10), velocity) is None
+
+
+def _gap_rows(xs, predicted=(1,)):
+    for i, x in enumerate(xs):
+        ball = candidate(x)
+        point = (
+            TrackPoint(source="predicted", center=ball.center)
+            if i in predicted
+            else TrackPoint(source="full", observation=ball, center=ball.center)
+        )
+        yield TrackedFrame(
+            frame_index=i,
+            timestamp_s=i / 30,
+            width=640,
+            height=480,
+            flags=[],
+            track_id=1,
+            point=point,
+            crop_attempted=False,
+        )
+
+
+def test_reverse_pass_only_revises_bracketed_estimates():
+    from strikevision.tracking.backward import smooth_gaps
+
+    rows = list(_gap_rows([100, 118, 100, 100, 100, 120], (1, 5)))
+    output = list(smooth_gaps(iter(rows)))
+    assert [r.frame_index for r in output] == list(range(6))
+    revised = output[1].point
+    assert revised.source == "bidirectional"
+    assert revised.forward_center == (118, 100)
+    assert revised.center == pytest.approx((109, 100))
+    assert revised.observation is None
+    assert output[-1].point.source == "predicted"
+    assert output[2].point.center == (100, 100)
+
+
+@pytest.mark.parametrize(
+    "problem", ["corrupt", "possible_gap", "bad_time", "distant", "new_track"]
+)
+def test_reverse_rejects_discontinuities(problem):
+    from strikevision.tracking.backward import smooth_gaps
+
+    end = 250 if problem == "distant" else 100
+    rows = list(_gap_rows([100, 118, end, end, end]))
+    if problem == "bad_time":
+        rows[1].timestamp_s = None
+    elif problem == "new_track":
+        for row in rows[2:]:
+            row.track_id = 2
+    elif problem != "distant":
+        rows[1].flags.append(problem)
+    assert list(smooth_gaps(rows))[1].point.source == "predicted"
+
+
+@pytest.mark.parametrize("light", [True, False])
+def test_foreground_recovery_and_no_feedback(light):
+    from strikevision.detection.background import Background
+
+    def image(*xs):
+        rgb = np.full((240, 320, 3), 40 if light else 220, np.uint8)
+        for x in xs:
+            cv2.circle(rgb, (x, 100), 10, (230,) * 3 if light else (15,) * 3, -1)
+        return rgb
+
+    bg = Background()
+    seed_point = TrackPoint(source="full", center=(100, 100), observation=candidate())
+    bg.update(image(100), 1, seed_point)
+    estimate = TrackPoint(source="predicted", center=(170, 100))
+    found = bg.update(image(165), 1, estimate)
+    assert found.source == "foreground"
+    assert found.observation is None and found.forward_center == estimate.center
+    assert found.center == pytest.approx((165, 100), abs=1)
+    assert bg.update(image(), 1, estimate) == estimate
+    assert bg.update(image(157, 183), 1, estimate) == estimate
+    assert bg.update(image(165), 2, estimate) == estimate
+    slow = TrackPoint(source="predicted", center=(103, 100))
+    assert bg.update(image(103), 1, slow) == slow

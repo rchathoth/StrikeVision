@@ -65,6 +65,8 @@ def score_track(labels, frames, tolerance=10):
         raise ValueError("Incorrect track length")
     rows = []
     predictions = {}
+    foreground = {}
+    supported = []
     for i, row in enumerate(frames):
         if (
             row["frame_index"] != i
@@ -76,11 +78,21 @@ def score_track(labels, frames, tolerance=10):
         center = point["center"]
         measured = point["source"] in {"full", "crop"}
         rows.append({"centers": [center] if measured else []})
-        if point["source"] == "predicted" and i not in labels["ignore"]:
+        motion = point["source"] == "foreground"
+        supported.append({"centers": [center] if measured or motion else []})
+        if motion and i not in labels["ignore"]:
+            ref = labels["centers"].get(str(i))
+            foreground[i] = dist(center, ref) if ref is not None else None
+        if (
+            point["source"] in {"predicted", "bidirectional"}
+            and i not in labels["ignore"]
+        ):
             ref = labels["centers"].get(str(i))
             predictions[i] = dist(center, ref) if ref else None
     return score_centers(labels, rows, tolerance) | {
-        "prediction_errors_px": predictions
+        "prediction_errors_px": predictions,
+        "foreground_errors_px": foreground,
+        "including_foreground": score_centers(labels, supported, tolerance),
     }
 
 

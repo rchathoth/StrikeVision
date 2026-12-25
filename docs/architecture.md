@@ -37,6 +37,12 @@ Inspection and goal sampling reject changes in decoded dimensions or orientation
 
 `detection/ball.py` letterboxes upright RGB, selects COCO sports ball predictions, maps boxes back to source pixels and suppresses duplicates. For sufficiently large, round, unclipped boxes it samples color gradients along 96 rays at half-pixel intervals. Iterative least squares rejects outliers. A fit needs support in all eight sectors. Confidence describes the detector alone. Evaluate center error, diameter error and measurement coverage separately by apparent size.
 
+## Ball tracking
+
+`workflows/tracking.py` runs forward association and local crop retries in the inference worker. `tracking/ball.py` confirms three consecutive matches and forecasts through short gaps. `detection/background.py` retains the last observed grayscale frame, compensates local translation and filters changed regions by size, shape and distance. It only supplements existing predictions. Large view changes and ambiguous regions can defeat this step.
+
+After confirmation, `tracking/backward.py` buffers short runs of estimates and up to six later observations. It runs the same Kalman filter on negated timestamps in reverse order. Fusion requires agreement between forecasts, continuous timing and compatible scale. A newly confirmed ID immediately after a gap requires tighter agreement at the first missing sample. Original IDs and detector observations stay intact. Predictions and motion cues never initialize a track.
+
 ## Verification and extension
 
 `tests/test_video.py` covers ingestion and inspection. `tests/test_goal.py` exercises both goal commands, refinement and consensus. `tests/test_ball.py` covers inference and measurement with synthetic inputs. The [development benchmark](../README.md#reproduce-the-development-benchmark) uses the labeled photos independently of pytest. Keep recordings, model weights and generated outputs outside the package.

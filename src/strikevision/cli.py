@@ -105,3 +105,22 @@ def ball_video(
     with errors("Video ball detection", av.FFmpegError, RuntimeError):
         for report in video_balls(video, model, confidence, debug):
             typer.echo(report.model_dump_json())
+
+
+@app.command()
+def track_ball(
+    video: Path,
+    model: Path = Path("debug/yolo11n-960.onnx"),
+    size: Annotated[
+        int, typer.Option(help="Square input matching the model export.")
+    ] = 960,
+    crops: bool = True,
+):
+    """Track one ball with timestamped observations and short predictions."""
+    import av
+
+    from .workflows.tracking import track_video
+
+    with errors("Ball tracking", av.FFmpegError, RuntimeError):
+        for report in track_video(video, model, size, crops):
+            typer.echo(report.model_dump_json())

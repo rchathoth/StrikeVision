@@ -91,3 +91,21 @@ class BallFrame(BaseModel):
     width: int
     height: int
     candidates: list[BallCandidate]
+
+
+class TrackPoint(BaseModel):
+    source: Literal["full", "crop", "predicted", "missing"]
+    center: Point | None = None
+    observation: BallCandidate | None = None
+    transverse_width_px: float | None = Field(default=None, gt=0)
+
+
+class TrackedFrame(BaseModel):
+    frame_index: int
+    timestamp_s: float | None
+    width: int
+    height: int
+    flags: list[str]
+    track_id: int | None
+    point: TrackPoint
+    crop_attempted: bool

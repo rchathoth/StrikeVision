@@ -85,23 +85,30 @@ def measure_ball(rgb, box, confidence):
 
 
 class BallDetector:
-    def __init__(self, model: Path, confidence: float = 0.25):
+    def __init__(self, model: Path, confidence: float = 0.25, *, size: int = SIZE):
         if not model.is_file():
             raise ValueError(f"Missing YOLO ONNX model: {model}")
         if not 0 < confidence < 1:
             raise ValueError("Confidence must be between zero and one")
+        if size <= 0 or size % 32:
+            raise ValueError("YOLO input size must be a positive multiple of 32")
+        self.size = size
         self.confidence = confidence
         try:
             self.net = cv2.dnn.readNetFromONNX(str(model))
         except cv2.error as exc:
             raise ValueError(f"Cannot load ONNX model: {exc}") from exc
 
-    def detect(self, rgb: np.ndarray) -> list[BallCandidate]:
+    def detect(
+        self, rgb: np.ndarray, *, threshold: float | None = None
+    ) -> list[BallCandidate]:
         h, w = rgb.shape[:2]
-        scale = SIZE / max(w, h)
+        threshold = self.confidence if threshold is None else threshold
+        size = self.size
+        scale = size / max(w, h)
         rw, rh = max(1, round(w * scale)), max(1, round(h * scale))
-        left, top = (SIZE - rw) // 2, (SIZE - rh) // 2
-        padded = np.full((SIZE, SIZE, 3), 114, np.uint8)
+        left, top = (size - rw) // 2, (size - rh) // 2
+        padded = np.full((size, size, 3), 114, np.uint8)
         padded[top : top + rh, left : left + rw] = cv2.resize(rgb, (rw, rh))
         try:
             self.net.setInput(cv2.dnn.blobFromImage(padded, 1 / 255))
@@ -113,7 +120,7 @@ class BallDetector:
         rows = output[0].T
         scores = rows[:, 4 + SPORTS_BALL]
         boxes, confidences = [], []
-        for row in rows[scores > self.confidence]:
+        for row in rows[scores > threshold]:
             if row[4:].argmax() != SPORTS_BALL or not np.isfinite(row).all():
                 continue
             x, y, bw, bh = map(float, row[:4])
@@ -125,7 +132,7 @@ class BallDetector:
                 boxes.append([x1, y1, x2 - x1, y2 - y1])
                 confidences.append(float(row[4 + SPORTS_BALL]))
         candidates = []
-        for i in cv2.dnn.NMSBoxes(boxes, confidences, self.confidence, 0.45):
+        for i in cv2.dnn.NMSBoxes(boxes, confidences, threshold, 0.45):
             x, y, bw, bh = boxes[i]
             candidates.append(measure_ball(rgb, (x, y, x + bw, y + bh), confidences[i]))
         return candidates

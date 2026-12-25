@@ -81,3 +81,49 @@ echo '7d8fd1717d9d5bbab6986cd134afb620649c7a394303d55b1e09fc00804cc5c1  debug/yo
 Both commands accept `--model` for a compatible raw COCO export and `--confidence` for the score threshold (default 0.25). The sports ball class includes other sports. Small or blurred balls may be missed. No tracking or shot selection runs here.
 
 Video emits one JSON object per decoded frame with source time in seconds, flags, upright dimensions and zero or more candidates. Corrupt frames skip inference. Each candidate has an orange bounding box, a red center and, when supported, a green fitted circle in the optional debug PNG. A null `diameter_px` means the center comes from the box. Check `measurement` for the reason. Video debug saves a full-resolution PNG for every frame with candidates, so use short clips for review.
+
+## Free-kick resolution benchmark
+
+The [reference labels](benchmarks/free_kick.json) cover one [Pexels training shot](https://www.pexels.com/video/a-child-kicking-ball-towards-goal-post-8940724/) at 1920 × 1080, 25 FPS. Centers are visually reviewed estimates from unannotated footage. Blur and partial occlusion limit their precision. Frames 0–91 contain the ball, frame 92 is clipped and excluded, and frames 93–177 count toward false positives. This is a development case outside the 30 FPS target.
+
+The nearest candidate within 10 source pixels counts once. Other candidates count as false positives. A visible ball without a match counts as a miss. Match counts were unchanged at 5 and 20 pixels. Error averages cover matched centers only. One warm CPU run per size used OpenCV 4.14, four threads, YOLO11n and a score threshold of 0.25. Times include preprocessing, inference and refinement, excluding decoding, process transfers and warmup.
+
+| Input | Precision | Recall | False positives | Setup 0–60 | Approach/contact 61–68 | Flight 69–91 | Longest gap | Mean error | Mean ms/frame |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 640 | 80.0% | 30.4% | 7 | 9/61 | 0/8 | 19/23 | 48 | 1.85 px | 41.3 |
+| 960 | 78.2% | 93.5% | 24 | 61/61 | 6/8 | 19/23 | 3 | 1.12 px | 81.4 |
+| 1280 | 64.5% | 96.7% | 49 | 61/61 | 8/8 | 20/23 | 3 | 1.06 px | 144.4 |
+
+For this shot 960 gives a useful balance. Most gains occur before flight. All three sizes miss the center at frame 89 where the crossbar obscures part of the ball. The CLI default remains 640.
+
+To reproduce, use the pinned weights above and the exact source file in the labels. The benchmark temporarily rebuilds the fixed attention shapes and detection grids for larger inputs. The scorer can also run on saved JSON alone.
+
+```sh
+uv run --with onnx==1.17.0 python benchmarks/ball_inference.py training.mp4 debug/free-kick-benchmark
+.venv/bin/python benchmarks/evaluate_ball.py debug/free-kick-benchmark --tolerance 10
+```
+
+## Track one ball
+
+The experimental tracker uses the 960 export. The original photo and video detectors still default to 640. If the 960 export is missing, build it once from the pinned 640 file above using the benchmark helper.
+
+```sh
+uv run --with onnx==1.17.0 python -c 'from pathlib import Path; from benchmarks.ball_inference import resize_export; resize_export(Path("debug/yolo11n.onnx"),960,Path("debug/yolo11n-960.onnx"))'
+.venv/bin/strikevision track-ball session.mov > debug/track.jsonl
+```
+
+Pass `--no-crops` to disable local retries. To use the original model, supply both `--size 640` and `--model debug/yolo11n.onnx`. Each JSON line includes the source index, timing, flags, track ID, crop attempt and a point. Three consecutive full-frame matches confirm a new track. The first two frames are buffered and released in order. Weak starts can be lost. The tracker follows only one hypothesis at a time.
+
+A constant-acceleration Kalman filter uses elapsed seconds, position and apparent size to associate candidates. A confirmed track can retry a missing or elongated proposal on a smaller window at 0.10 confidence. The source is `full`, `crop`, `predicted` or `missing`. Only the first two contain measurements. Predictions expire after 140 ms without an observation and can drift rapidly, especially near collisions. Missing or non-increasing timestamps break the track.
+
+For moving balls without a circle fit, `transverse_width_px` estimates width perpendicular to image velocity from paired edges. Keep it separate from `observation.diameter_px` until validation against known diameters. Avoid using it for physical depth or speed.
+
+### Development results on the same training shot
+
+| 960 pipeline | Measured hits / 92 | False positives | Flight hits / 23 | Mean matched error |
+|---|---:|---:|---:|---:|
+| Detector | 86 | 24 | 19 | 1.12 px |
+| Tracking without crops | 86 | 0 | 19 | 1.12 px |
+| Tracking with crops | 89 | 0 | 20 | 1.10 px |
+
+The crop recovered frames 67–69. Frames 89–91 were predicted with errors of 4.9, 16.8 and 47.6 px. This clip informed tuning. Evaluate on separate sessions before generalizing. To score a track JSONL with the same frame order and dimensions, run `.venv/bin/python benchmarks/evaluate_ball.py debug/free-kick-benchmark/track.jsonl`. The scorer excludes predictions from measured hits and reports prediction errors separately. Track JSONL does not contain a source checksum, so use only the labeled clip.

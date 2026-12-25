@@ -98,3 +98,20 @@ def test_video_frames(monkeypatch):
     assert second.timestamp_s is None and "corrupt" in second.flags
     assert first.candidates == second.candidates == []
     pool.submit.assert_called_once()
+
+
+@pytest.mark.parametrize("size", [640, 960, 1280])
+def test_scaled_model_back_projection(tmp_path, monkeypatch, size):
+    model = tmp_path / "model.onnx"
+    model.touch()
+    net = Mock()
+    output = np.zeros((1, 84, 1), np.float32)
+    output[0, :4, 0] = [size / 4, size / 2, size / 16, size / 16]
+    output[0, 36, 0] = 0.8
+    net.forward.return_value = output
+    monkeypatch.setattr(cv2.dnn, "readNetFromONNX", lambda _: net)
+    detector = BallDetector(model, size=size)
+    (ball,) = detector.detect(np.zeros((1080, 1920, 3), np.uint8))
+    assert net.setInput.call_args.args[0].shape == (1, 3, size, size)
+    assert ball.center == pytest.approx((480, 540))
+    assert ball.box_xyxy == pytest.approx((420, 480, 540, 600))

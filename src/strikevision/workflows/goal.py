@@ -1,54 +1,52 @@
-import json
+"""Locate a goal in a photo or combine observations from a stationary video."""
+
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
 
-from strikevision.detection.goal import Method, detect_goal
+from .. import visualization
+from ..detection.consensus import consensus
+from ..ingestion import read_photo
+from ..schemas import GoalSample, Method
+from . import detect_frames
 
 
 def inspect_goal(photo: Path, method: Method, debug: Path | None = None):
-    with Image.open(photo) as source:
-        image = ImageOps.exif_transpose(source).convert("RGB")
+    from ..detection.goal import detect_goal
+
+    image = read_photo(photo)
     diagnostics = {} if debug else None
     report, segments = detect_goal(np.asarray(image), method, diagnostics=diagnostics)
     if debug:
-        debug.mkdir(parents=True, exist_ok=False)
-        lines = image.copy()
-        pen = ImageDraw.Draw(lines)
-        for segment in segments:
-            pen.line(
-                segment.points.flatten().tolist(),
-                fill="cyan" if segment.detector == Method.lsd else "orange",
-                width=2,
-            )
-        lines.save(debug / "segments.png")
-        stages = image.copy()
-        pen = ImageDraw.Draw(stages)
-        for group, color in [("bars", "orange"), ("posts", "cyan")]:
-            for a, b in diagnostics[group]:
-                pen.line([tuple(a), tuple(b)], fill=color, width=2)
-        stages.save(debug / "merged.png")
-        candidates = image.copy()
-        pen = ImageDraw.Draw(candidates)
-        for item in sorted(diagnostics["attempts"], key=lambda a: a.get("score", 0)):
-            if "score" in item:
-                corners = [tuple(p) for p in item["quad"]]
-                pen.line(
-                    corners + corners[:1],
-                    fill="lime" if item["decision"] == "selected" else "orange",
-                    width=2,
-                )
-        candidates.save(debug / "candidates.png")
-        (debug / "diagnostics.json").write_text(
-            json.dumps(diagnostics, indent=2) + "\n"
-        )
-        pen = ImageDraw.Draw(image)
-        if report.opening:
-            corners = report.opening.polygon()
-            pen.line(corners + [corners[0]], fill="lime", width=3)
-            for x, y in corners:
-                pen.ellipse((x - 5, y - 5, x + 5, y + 5), fill="yellow")
-        image.save(debug / "opening.png")
-        (debug / "goal.json").write_text(report.model_dump_json(indent=2) + "\n")
+        debug.mkdir(parents=True)
+        visualization.draw_goal(image, segments, diagnostics, report.opening, debug)
+        visualization.save_report(debug / "goal.json", report)
     return report
+
+
+def _detect(rgb, method):
+    from ..detection.goal import detect_goal
+
+    return detect_goal(rgb, Method(method))[0]
+
+
+def inspect_video_goal(
+    path: Path, method: str = "lsd", count: int = 10, debug: Path | None = None
+):
+    from ..ingestion.video import sample_frames
+
+    if count < 3:
+        raise ValueError("Consensus needs at least three requested frames")
+    samples = []
+    frames = sample_frames(path, count)
+    for frame, rgb, report in detect_frames(frames, _detect, method, debug=debug):
+        sample = GoalSample(frame_index=frame.index, detection=report)
+        samples.append(sample)
+        if debug:
+            visualization.draw_sample(rgb, sample, debug)
+    result = consensus(samples, rgb.shape[1], rgb.shape[0])
+    if debug:
+        visualization.save_report(debug / "goal.json", result)
+        if result.opening:
+            visualization.draw_consensus(result, debug)
+    return result

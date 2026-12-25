@@ -1,5 +1,5 @@
 import json
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -89,13 +89,10 @@ def test_video_frames(monkeypatch):
         video.Frame(1, None, None, rgb, 90, ["corrupt", "missing_timestamp"]),
     ]
     monkeypatch.setattr(video, "read_frames", lambda _: iter(frames))
-    pool = Mock()
-    pool.submit.return_value.result.return_value = []
-    executor = Mock()
-    executor.return_value.__enter__ = Mock(return_value=pool)
-    executor.return_value.__exit__ = Mock(return_value=False)
-    monkeypatch.setattr(ball, "ProcessPoolExecutor", executor)
-    first, second = ball.video_balls(None, None, 0.25)
+    with patch("strikevision.workflows.ProcessPoolExecutor") as executor:
+        pool = executor.return_value.__enter__.return_value
+        pool.submit.return_value.result.return_value = []
+        first, second = ball.video_balls(None, None, 0.25)
     assert (first.width, first.height) == (80, 120)
     assert first.timestamp_s == float(Fraction(2, 30))
     assert second.timestamp_s is None and "corrupt" in second.flags

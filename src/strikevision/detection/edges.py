@@ -3,21 +3,33 @@
 import cv2
 import numpy as np
 
+MIN_GRADIENT = 65
+NEARBY = np.arange(-2, 3)
+
+
+def perpendicular(axis):
+    return np.array([-axis[1], axis[0]])
+
+
+def _gradients(channel):
+    smooth = cv2.GaussianBlur(channel, (3, 3), 0)
+    return cv2.Sobel(smooth, cv2.CV_16S, 1, 0), cv2.Sobel(smooth, cv2.CV_16S, 0, 1)
+
 
 class EdgeMap:
     def __init__(self, gray, rgb):
         self.rgb = rgb
-        smooth = cv2.GaussianBlur(gray, (3, 3), 0)
-        self.gx = cv2.Sobel(smooth, cv2.CV_16S, 1, 0)
-        self.gy = cv2.Sobel(smooth, cv2.CV_16S, 0, 1)
-
+        self.gx, self.gy = _gradients(gray)
         # Blue often separates a shaded goal from equally bright grass.
-        blue = cv2.GaussianBlur(rgb[:, :, 2], (3, 3), 0)
-        self.bx = cv2.Sobel(blue, cv2.CV_16S, 1, 0)
-        self.by = cv2.Sobel(blue, cv2.CV_16S, 0, 1)
+        self.bx, self.by = _gradients(rgb[:, :, 2])
 
-    def profile(self, samples, axis, offsets):
-        """Unsigned normal contrast in a strip. Polarity can flip at the horizon."""
+    def colors(self, points):
+        h, w = self.gx.shape
+        x, y = np.moveaxis(np.rint(points).astype(int), -1, 0)
+        return self.rgb[y.clip(0, h - 1), x.clip(0, w - 1)]
+
+    def profile(self, samples, axis, offsets=NEARBY, *, signed=False):
+        """Signed grayscale for merging, unsigned gray/blue for varying backgrounds."""
         dx, dy = axis
         h, w = self.gx.shape
         x = np.rint(samples[:, 0, None] - dy * offsets).astype(int)
@@ -27,43 +39,33 @@ class EdgeMap:
 
         def strength(gx, gy):
             u, v = gx[y, x], gy[y, x]
-            normal = np.abs(dx * v - dy * u)
-            return np.where(valid & (normal > 1.5 * np.abs(dx * u + dy * v)), normal, 0)
+            normal = dx * v - dy * u
+            return np.where(np.abs(normal) > 1.5 * np.abs(dx * u + dy * v), normal, 0)
 
-        return np.maximum(strength(self.gx, self.gy), strength(self.bx, self.by))
+        gray = strength(self.gx, self.gy)
+        if signed:
+            return gray  # Retain clipped border samples for segment merging.
+        blue = strength(self.bx, self.by)
+        return np.where(valid, np.maximum(np.abs(gray), np.abs(blue)), 0)
 
-    def coverage(self, a, b):
+    def coverage(self, a, b, *, consistent=False):
+        """Fraction with a nearby edge, optionally requiring consistent polarity."""
         length = np.linalg.norm(b - a)
         if length < 1:
             return 0.0
         samples = np.linspace(a, b, min(512, int(length) + 1))
-        return float(
-            (
-                self.profile(samples, (b - a) / length, np.arange(-2, 3)).max(axis=1)
-                >= 65
-            ).mean()
-        )
+        profile = self.profile(samples, (b - a) / length, signed=consistent)
+        if not consistent:
+            return float((profile.max(axis=1) >= MIN_GRADIENT).mean())
+        positive = (profile > MIN_GRADIENT).any(axis=1)
+        negative = (profile < -MIN_GRADIENT).any(axis=1)
+        return float(max(positive.mean(), negative.mean()))
 
-    def support(self, a, b):
-        """Fraction of samples with a nearby normal gradient of consistent sign."""
-        length = np.linalg.norm(b - a)
-        if length < 1:
-            return 0.0
-        dx, dy = (b - a) / length
-        h, w = self.gx.shape
-        offsets = np.arange(-2, 3)
-        samples = np.linspace(a, b, min(512, int(length) + 1))
-        x = np.rint(samples[:, 0, None] - dy * offsets).astype(int).clip(0, w - 1)
-        y = np.rint(samples[:, 1, None] + dx * offsets).astype(int).clip(0, h - 1)
-        gx, gy = self.gx[y, x], self.gy[y, x]
-        normal = dx * gy - dy * gx
-        threshold = np.maximum(65, 1.5 * np.abs(dx * gx + dy * gy))
-        return float(
-            max(
-                (normal > threshold).any(axis=1).mean(),
-                (normal < -threshold).any(axis=1).mean(),
-            )
-        )
+
+def _line_axes(points):
+    delta = points[:, 1] - points[:, 0]
+    lengths = np.linalg.norm(delta, axis=1)
+    return lengths, delta / np.maximum(lengths[:, None], 1e-6)
 
 
 def merge_segments(points, edges):
@@ -73,9 +75,7 @@ def merge_segments(points, edges):
     tolerance = max(1.6, size * 0.001)
     if not len(points):
         return
-    delta = points[:, 1] - points[:, 0]
-    lengths = np.linalg.norm(delta, axis=1)
-    directions = delta / np.maximum(lengths[:, None], 1e-6)
+    lengths, directions = _line_axes(points)
     available = lengths >= max(6, size * 0.009)
     for i in np.argsort(-lengths):
         if lengths[i] < max(10, size * 0.025):
@@ -84,7 +84,7 @@ def merge_segments(points, edges):
             continue
         base = points[i, 0]
         axis = directions[i]
-        normal = np.array([-axis[1], axis[0]])
+        normal = perpendicular(axis)
         ids = np.flatnonzero(available & (np.abs(directions @ normal) < 0.075))
         relative = points[ids] - base
         close = (np.abs(relative @ normal) <= tolerance).all(axis=1)
@@ -101,34 +101,29 @@ def merge_segments(points, edges):
             lo, hi = min(lo, new_lo), max(hi, new_hi)
         available[ids[connected]] = False
         line = base + np.array([lo, hi])[:, None] * axis
-        if (
-            abs(line[1, 0] - line[0, 0]) < 0.12 * w
-            and abs(line[1, 1] - line[0, 1]) < 0.07 * h
-        ):
+        dx, dy = np.abs(line[1] - line[0])
+        if dx < 0.12 * w and dy < 0.07 * h:
             continue
-        if edges.support(*line) >= 0.65 or (
-            abs(line[1, 1] - line[0, 1]) > 0.12 * h and edges.coverage(*line) >= 0.80
+        if edges.coverage(*line, consistent=True) >= 0.65 or (
+            dy > 0.12 * h and edges.coverage(*line) >= 0.80
         ):
             yield line
 
 
 def supported_lines(points, edges):
     """Bridge fragments with slightly different fitted slopes using their outer endpoints."""
-    lines = list(merge_segments(points, edges))
-    if not lines:
+    lines = np.array(list(merge_segments(points, edges)))
+    if not len(lines):
         return
-    pairs = np.array(lines)
-    vectors = pairs[:, 1] - pairs[:, 0]
-    lengths = np.linalg.norm(vectors, axis=1)
-    axes = vectors / lengths[:, None]
+    lengths, axes = _line_axes(lines)
     tolerance = max(3.5, min(edges.gx.shape) * 0.0015)
     for i, line in enumerate(lines):
         yield line
-        normal = np.array([-axes[i, 1], axes[i, 0]])
+        normal = perpendicular(axes[i])
         aligned = np.flatnonzero(
             (np.arange(len(lines)) > i)
             & (np.abs(axes @ normal) < 0.065)
-            & (np.abs((pairs - line[0]) @ normal).min(axis=1) < tolerance)
+            & (np.abs((lines - line[0]) @ normal).min(axis=1) < tolerance)
         )
         for j in aligned:
             pts = np.vstack([line, lines[j]])
@@ -139,6 +134,9 @@ def supported_lines(points, edges):
                 lengths[i] + lengths[j]
             ):
                 continue
-            distance = np.abs((pts - pts[0]) @ np.array([-axis[1], axis[0]])) / length
-            if distance.max() <= tolerance and edges.support(pts[0], pts[-1]) >= 0.85:
+            distance = np.abs((pts - pts[0]) @ perpendicular(axis)) / length
+            if (
+                distance.max() <= tolerance
+                and edges.coverage(pts[0], pts[-1], consistent=True) >= 0.85
+            ):
                 yield pts[[0, -1]]

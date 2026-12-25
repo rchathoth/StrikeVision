@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from strikevision.schemas.goal import GoalSample, Opening, VideoGoalReport
+from strikevision.schemas import GoalSample, Opening, VideoGoalReport
 
 
 def consensus(samples: list[GoalSample], width: int, height: int) -> VideoGoalReport:
@@ -28,30 +28,28 @@ def consensus(samples: list[GoalSample], width: int, height: int) -> VideoGoalRe
     center = np.median(quads[mask], axis=0)
     deviation = np.linalg.norm(quads - center, axis=2).max(axis=1)
     mask &= deviation <= tolerance[seed]
-    if not mask.any():
+    accepted = quads[mask]
+    count = len(accepted)
+    if not count:
         result.status = "unstable"
         return result
-    center = np.median(quads[mask], axis=0)
+    center = np.median(accepted, axis=0)
     result.agreeing_frames = [s.frame_index for s, ok in zip(visible, mask) if ok]
-    result.max_deviation_px = float(np.linalg.norm(quads[mask] - center, axis=2).max())
+    result.max_deviation_px = float(np.linalg.norm(accepted - center, axis=2).max())
 
     # A coherent second view or gradual drift must not be averaged into the goal.
     competing = neighbors[~mask][:, ~mask]
     persistent = competing.sum(axis=1).max(initial=0) >= 2
     drift = False
-    if mask.sum() >= 4:
-        accepted = quads[mask]
-        k = max(2, len(accepted) // 3)
+    if count >= 4:
+        k = max(2, count // 3)
         movement = np.median(accepted[-k:], axis=0) - np.median(accepted[:k], axis=0)
         drift = np.linalg.norm(movement, axis=1).max() > tolerance[seed, seed]
-    if persistent or drift or (len(visible) >= 3 and mask.sum() * 2 <= len(visible)):
+    if persistent or drift or (len(visible) >= 3 and count * 2 <= len(visible)):
         result.status = "unstable"
-    elif mask.sum() < 3 or mask.sum() * 2 <= len(samples):
+    elif count < 3 or count * 2 <= len(samples):
         result.status = "insufficient_evidence"
     else:
         result.status = "candidate"
-        tl, tr, br, bl = center
-        result.opening = Opening(
-            top_left=tl, top_right=tr, bottom_right=br, bottom_left=bl
-        )
+        result.opening = Opening.from_polygon(center)
     return result

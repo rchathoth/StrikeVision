@@ -1,73 +1,43 @@
 from collections import Counter
-from contextlib import nullcontext
 from pathlib import Path
 
-import av
-
-from ..ingestion.video import frames, video_stream
-from ..schemas.video import VideoReport
-from ..visualization.debug import debug_writer
+from ..ingestion.video import frames, open_video
+from ..schemas import VideoReport
+from ..visualization import debug_writer
 
 
 def inspect_video(
     path: Path, *, slow_motion=False, debug: Path | None = None
 ) -> VideoReport:
-    if not path.is_file():
-        raise ValueError(f"Expected a local video file: {path}")
-    with av.open(str(path)) as source:
-        stream = video_stream(source)
+    with open_video(path, local=True) as (source, stream):
         rate = stream.base_rate or stream.average_rate
         tags = source.metadata | stream.metadata
+        keys = ("camera", "make", "model", "lens", "focal")
         camera = {
-            k: v
-            for k, v in tags.items()
-            if any(
-                key in k.lower() for key in ("camera", "make", "model", "lens", "focal")
-            )
+            k: v for k, v in tags.items() if any(key in k.lower() for key in keys)
         }
         issues = Counter()
-        count = 0
-        with (
-            debug_writer(debug, stream.average_rate or rate)
-            if debug
-            else nullcontext() as write
-        ):
-            for frame in frames(source, stream):
-                if count == 0:
+        with debug_writer(debug, stream.average_rate or rate) as write:
+            for frame in frames(source, stream, fixed=True):
+                if frame.index == 0:
                     first = frame.timestamp
-                    height, width = frame.rgb.shape[:2]
-                    rotation = frame.rotation_ccw
-                elif (
-                    frame.rgb.shape[:2] != (height, width)
-                    or rotation != frame.rotation_ccw
-                ):
-                    raise ValueError(
-                        "Frame dimensions or orientation changed during recording"
-                    )
                 issues.update(frame.flags)
-                count += 1
                 if write:
                     write(frame)
-            if not count:
-                raise ValueError("No decodable video frames")
+        count = frame.index + 1
+        height, width = frame.rgb.shape[:2]
         valid = count > 1 and not (
             issues["missing_timestamp"] or issues["non_increasing_timestamp"]
         )
         fps = float((count - 1) / (frame.timestamp - first)) if valid else None
-        status = (
-            "unknown_capture_rate"
-            if slow_motion
-            else "assumed_normal_speed"
-            if valid
-            else "invalid_timestamps"
-        )
-        capture = fps if not slow_motion else None
+        status = "assumed_normal_speed" if valid else "invalid_timestamps"
+        capture = None if slow_motion else fps
         return VideoReport(
             format=source.format.name,
             codec=stream.codec_context.name,
             width=width,
             height=height,
-            rotation_ccw=rotation,
+            rotation_ccw=frame.rotation_ccw,
             camera=camera,
             duration_s=float(stream.duration * stream.time_base)
             if stream.duration is not None
@@ -77,7 +47,7 @@ def inspect_video(
             effective_fps=fps,
             frame_count=count,
             issues=dict(issues),
-            timing_status=status,
+            timing_status="unknown_capture_rate" if slow_motion else status,
             minimum_fps_met=capture >= 30 if capture is not None else None,
             advanced_fps_met=capture >= 60 if capture is not None else None,
         )

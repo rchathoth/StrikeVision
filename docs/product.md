@@ -2,7 +2,7 @@
 
 ## Phase 1 — MVP
 
-**Status:** Product scope agreed; technical design in progress. Video ingestion and debugging implemented, pending field validation.
+**Status** — Video inspection, goal detection and ball detection are implemented for offline review. Field validation, tracking and shot analytics remain open.
 
 ### Product objective
 
@@ -333,31 +333,7 @@ Require evidence that the entire ball crossed through the opening. With positive
 - Pydantic schemas for versioned JSON containing shot records, session summaries, calibration status and metric coverage. Provide annotated MP4 and diagnostic plots for debugging.
 - Verify model, dataset and dependency licenses before distribution.
 
-### Repository layout
-
-```text
-strikevision/
-├── src/strikevision/
-│   ├── ingestion/
-│   ├── detection/
-│   ├── calibration/
-│   ├── tracking/
-│   ├── shots/              # Shot event detection and segmentation
-│   ├── reconstruction/
-│   ├── analytics/
-│   ├── schemas/
-│   ├── visualization/
-│   ├── workflows/          # End-to-end orchestration
-│   └── cli.py
-├── tests/
-├── docs/
-│   ├── architecture.md
-│   └── product.md
-├── pyproject.toml
-└── uv.lock
-```
-
-This is the intended capability layout as components are implemented. The current tree is documented in `docs/architecture.md`; do not create empty folders for planned capabilities.
+See the [codebase architecture](architecture.md) for the implemented modules and [README](../README.md) for commands and benchmark setup.
 
 ### Build order
 
@@ -376,7 +352,7 @@ This is the intended capability layout as components are implemented. The curren
 
 | Component | Status | Key decisions remaining |
 |---|---|---|
-| 1. Video ingestion | Design agreed | Exact data types/interfaces, supported formats, orientation/timebase policy, dependency versions, tests |
+| 1. Video ingestion | Implemented with synthetic tests | Real-device validation, supported formats and orientation/timebase edge cases |
 | 2. Goal detection | Classical baseline implemented | Candidate geometry and ranking, corner refinement, frame sampling/aggregation, confidence/failure criteria, evaluation data |
 | 3. Ball detection | YOLO11n and circle fit implemented, field validation pending | YOLO variant and fine-tuning data if needed, center/radius estimation, blur/occlusion, detection confidence |
 | 4. Player detection and pose | Baseline agreed | Landmark confidence and kicking-foot attribution thresholds |
@@ -404,25 +380,4 @@ No hard accuracy percentages or runtime requirements. Measure errors, coverage, 
 
 Use diverse camera positions, field/goal backgrounds, distances, frame rates, resolutions, and lighting conditions. Keep test footage separate from any future training/tuning footage, ideally by recording session or location. For speed, spin, and other physical quantities, distinguish an independent reference measurement from the engine's own estimate.
 
-## 7. Current checkpoint
-
-- [x] Phase 1 product scope and individual shot features agreed.
-- [x] Session analytics agreed.
-- [x] Standalone engine architecture and recording constraints agreed.
-- [x] Accuracy-first, offline processing agreed.
-- [x] Component 1 ingestion direction agreed.
-- [x] Component 2 initial approach: classical computer vision (A).
-- [x] Component 2 edge and line extraction design agreed.
-- [x] One target goal per session, prioritizing size and centrality.
-- [x] Separate classical goal localization from trajectory-based outcome analysis.
-- [x] Detection, tracking and shot segmentation baseline agreed (3, 4, 6, 7).
-- [x] Calibration, partial results fallback and trajectory reconstruction agreed (5, 8).
-- [x] Shot metrics, session aggregation and output direction agreed (9, 10).
-- [x] Stack, repository layout, build order and validation plan agreed.
-- [x] Project foundation, video ingestion and debugging tools (synthetic tests).
-- [ ] Validate ingestion and goal detection on real shooting sessions.
-- [ ] Validate Component 2 ranking, refinement, sampling and failure criteria.
-- [ ] Finalize interfaces and assemble the reference dataset.
-- [ ] Implement and validate the engine.
-
-This document is a living product and technical decision record. Update confirmed decisions and open questions as the design progresses.
+The next field validation should cover ingestion, goal localization, frame consensus and ball measurements on the same stationary recordings. Use those observations to finalize the calibration inputs.

@@ -8,7 +8,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from strikevision.detection.goal import Method, detect_goal
+from strikevision.detection.goal import detect_goal
+from strikevision.ingestion import read_photo
+from strikevision.schemas import Method
 
 
 def measure(prediction, reference):
@@ -79,8 +81,7 @@ def main():
         path = args.photos / name
         if hashlib.sha256(path.read_bytes()).hexdigest() != row["sha256"]:
             raise ValueError(f"Unexpected image content for {path}")
-        with Image.open(path) as original:
-            image = ImageOps.exif_transpose(original).convert("RGB")
+        image = read_photo(path)
         if list(image.size) != row["size"]:
             raise ValueError(f"Unexpected dimensions for {path}")
         reference = np.array(row["corners"])
@@ -95,21 +96,20 @@ def main():
                 ) * image.size / variant.size - 0.5
                 prediction = native.tolist()
             resized.setdefault(scale, {})[name] = measure(prediction, reference)
+        rgb = np.asarray(image)
         for method in Method:
             trace = {} if method == Method.lsd else None
-            report, _ = detect_goal(np.asarray(image), method, diagnostics=trace)
+            report, _ = detect_goal(rgb, method, diagnostics=trace)
             prediction = report.opening.polygon() if report.opening else report.status
             before = measure(row["baseline"][method], reference)
             after = measure(prediction, reference)
             results.setdefault(method, {})[name] = {"before": before, "after": after}
             if method == Method.lsd:
                 diagnostics[name] = trace
-                sheet.paste(
-                    panel(image, name, "Before", before, reference), (0, i * 398)
-                )
-                sheet.paste(
-                    panel(image, name, "After", after, reference), (536, i * 398)
-                )
+                for x, label, result in [(0, "Before", before), (536, "After", after)]:
+                    sheet.paste(
+                        panel(image, name, label, result, reference), (x, i * 398)
+                    )
     summary = {
         method: {
             stage: summarize([r[stage] for r in photos.values()])
@@ -122,15 +122,9 @@ def main():
     }
     args.output.mkdir(parents=True, exist_ok=False)
     sheet.save(args.output / "comparison.jpg", quality=95, subsampling=0)
-    (args.output / "metrics.json").write_text(
-        json.dumps(
-            {"summary": summary, "photos": results, "lsd_resized": resized}, indent=2
-        )
-        + "\n"
-    )
-    (args.output / "diagnostics.json").write_text(
-        json.dumps(diagnostics, indent=2) + "\n"
-    )
+    metrics = {"summary": summary, "photos": results, "lsd_resized": resized}
+    for name, data in [("metrics", metrics), ("diagnostics", diagnostics)]:
+        (args.output / f"{name}.json").write_text(json.dumps(data, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
 
 

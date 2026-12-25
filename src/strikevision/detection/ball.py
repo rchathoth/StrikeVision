@@ -5,19 +5,19 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from strikevision.schemas.ball import BallCandidate
+from strikevision.schemas import BallCandidate
 
 SIZE = 640
 SPORTS_BALL = 32
+ANGLES = np.arange(96) * (2 * np.pi / 96)
+RAYS = np.column_stack((np.cos(ANGLES), np.sin(ANGLES)))
 
 
 def _fit_boundary(rgb, center, radius):
     # Sample across the expected contour. Color differences also capture
     # boundaries with similar luminance on the ball and the grass.
-    angles = np.arange(96) * (2 * np.pi / 96)
-    directions = np.column_stack((np.cos(angles), np.sin(angles)))
     distances = np.arange(0.65 * radius - 1, 1.35 * radius + 1, 0.5)
-    coords = center + directions[:, None, :] * distances[None, :, None]
+    coords = center + RAYS[:, None, :] * distances[None, :, None]
     profiles = cv2.remap(
         rgb,
         coords.astype(np.float32),
@@ -27,24 +27,24 @@ def _fit_boundary(rgb, center, radius):
     ).astype(float)
     gradient = np.linalg.norm(profiles[:, 4:] - profiles[:, :-4], axis=2)
     prior = np.exp(-0.5 * ((distances[2:-2] - radius) / (0.12 * radius)) ** 2)
-    local = (gradient[:, 1:-1] >= gradient[:, :-2]) & (
-        gradient[:, 1:-1] > gradient[:, 2:]
-    )
-    peaks = 1 + (gradient[:, 1:-1] * prior[1:-1] * local).argmax(axis=1)
-    points = center + directions * distances[peaks + 2, None]
+    interior = gradient[:, 1:-1]
+    local = (interior >= gradient[:, :-2]) & (interior > gradient[:, 2:])
+    peaks = 1 + (interior * prior[1:-1] * local).argmax(axis=1)
+    points = center + RAYS * distances[peaks + 2, None]
     strong = local.any(axis=1) & (gradient[np.arange(len(peaks)), peaks] >= 65)
+    offsets = points - center
     keep = strong
     # Iteratively reject rays that hit internal panels or background clutter.
     tolerance = max(1.0, 0.04 * radius)
     for margin in (2 * tolerance, tolerance, tolerance):
         if keep.sum() < 60:
             return None
-        offsets = points[keep] - center
-        matrix = np.column_stack((2 * offsets, np.ones(len(offsets))))
-        fit = np.linalg.lstsq(matrix, (offsets**2).sum(axis=1), rcond=None)[0]
+        inliers = offsets[keep]
+        matrix = np.column_stack((2 * inliers, np.ones(len(inliers))))
+        fit = np.linalg.lstsq(matrix, (inliers**2).sum(axis=1), rcond=None)[0]
         shift = fit[:2]
         r = np.sqrt(max(0, fit[2] + shift @ shift))
-        residual = np.abs(np.linalg.norm(points - center - shift, axis=1) - r)
+        residual = np.abs(np.linalg.norm(offsets - shift, axis=1) - r)
         keep = strong & (residual <= margin)
     # Require evidence around the circumference, not just one arc.
     if (

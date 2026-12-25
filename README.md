@@ -1,6 +1,6 @@
 # StrikeVision
 
-Offline soccer shooting analytics in Python. Inspect a recording or estimate the goal opening from a photo or stationary clip.
+Offline soccer shooting analytics in Python. Inspect a recording, locate a goal opening or detect balls in photos and video.
 
 With Python 3.12+ and uv, run from this directory
 
@@ -10,7 +10,7 @@ uv run strikevision inspect session.mov --debug debug/session
 uv run pytest
 ```
 
-In the prepared workspace, use `.venv/bin/strikevision` directly. Omit `--debug` for JSON on stdout only. Choose a fresh output directory for each debug run. It receives the report, per-frame CSV, a frame interval plot when intervals exist, and an upright silent MP4 with frame numbers, source timestamps and warnings. The preview uses constant playback cadence. Use source timestamps for measurements. Failed runs may leave partial debug files.
+After setup, you can also use `.venv/bin/strikevision` directly. Omit `--debug` for JSON on stdout only. Choose a fresh output directory for each debug run. It receives the report, per-frame CSV, a frame interval plot when intervals exist, and an upright silent MP4 with frame numbers, source timestamps and warnings. The preview uses constant playback cadence. Use source timestamps for measurements. Failed runs may leave partial debug files.
 
 ## Reading the report
 

@@ -1,0 +1,308 @@
+[
+{
+  "photo": "1.jpg",
+  "credit": "ITSA Goal Posts Ltd",
+  "source": "https://www.itsagoal.net/all-products/football-goal-posts/adult-goalposts/",
+  "image": "https://www.itsagoal.net/wp-content/uploads/2013/07/aluminum-goal-post-portable-24-x-8-adult-goal-that-will-fit-in-a-carry-bag.jpg",
+  "size": [
+    612,
+    363
+  ],
+  "sha256": "3831cdd71f3034854a595273a82c672a1dff6c71119e91fef462b707881f7f44",
+  "corners": [
+    [
+      178,
+      113
+    ],
+    [
+      512,
+      134
+    ],
+    [
+      512,
+      264
+    ],
+    [
+      178,
+      304
+    ]
+  ],
+  "baseline": {
+    "lsd": "ambiguous",
+    "hough": "not_found",
+    "both": "ambiguous"
+  }
+},
+{
+  "photo": "2.jpg",
+  "credit": "ITSA Goal Posts Ltd",
+  "source": "https://www.itsagoal.net/product/folding-aluminium-goal-post-elliptical-adult-foldaway-24x8/",
+  "image": "https://www.itsagoal.net/wp-content/uploads/2015/02/aluminium-goal-post-elliptical-adult-foldaway-24-x8-goal-19215.jpg",
+  "size": [
+    1000,
+    671
+  ],
+  "sha256": "a528a77f13b659e0f147a850bdcec904a204c6664167ee5946718948f80b3d4e",
+  "corners": [
+    [
+      181,
+      213
+    ],
+    [
+      625,
+      145
+    ],
+    [
+      628,
+      561
+    ],
+    [
+      185,
+      421
+    ]
+  ],
+  "baseline": {
+    "lsd": [
+      [
+        180.39715576171875,
+        207.702880859375
+      ],
+      [
+        622.99609375,
+        134.99041748046875
+      ],
+      [
+        628.3657836914062,
+        561.718017578125
+      ],
+      [
+        184.0721893310547,
+        414.35919189453125
+      ]
+    ],
+    "hough": "not_found",
+    "both": [
+      [
+        180.39715576171875,
+        207.702880859375
+      ],
+      [
+        622.99609375,
+        134.99041748046875
+      ],
+      [
+        628.3657836914062,
+        561.718017578125
+      ],
+      [
+        184.0721893310547,
+        414.35919189453125
+      ]
+    ]
+  }
+},
+{
+  "photo": "3.jpg",
+  "credit": "ITSA Goal Posts Ltd",
+  "source": "https://www.itsagoal.net/product/folding-aluminium-goal-post-elliptical-adult-foldaway-24x8/",
+  "image": "https://www.itsagoal.net/wp-content/uploads/2015/02/aluminium-goal-post-elliptical-adult-foldaway-24-x8-goal-2-19212.jpg",
+  "size": [
+    1000,
+    681
+  ],
+  "sha256": "9fdd3ab5aa278ee3188caefc5669ec251da28eb87e0438bc9837ea080ccaa8a4",
+  "corners": [
+    [
+      187,
+      185
+    ],
+    [
+      803,
+      112
+    ],
+    [
+      804,
+      553
+    ],
+    [
+      183,
+      423
+    ]
+  ],
+  "baseline": {
+    "lsd": "not_found",
+    "hough": "not_found",
+    "both": [
+      [
+        187.4064178466797,
+        184.1847381591797
+      ],
+      [
+        823.2194213867188,
+        115.66571044921875
+      ],
+      [
+        822.3692626953125,
+        220.62899780273438
+      ],
+      [
+        183.09432983398438,
+        413.1244201660156
+      ]
+    ]
+  }
+},
+{
+  "photo": "4.jpg",
+  "credit": "ITSA Goal Posts Ltd",
+  "source": "https://www.itsagoal.net/product/steel-football-goalposts-basic-nut-bolt-full-size-24x8-60mm-tube/",
+  "image": "https://www.itsagoal.net/wp-content/uploads/2013/07/steel-football-goalposts-basic-nut-bolt-24-x8-60mm-tube-pair-of-goals.jpg",
+  "size": [
+    400,
+    282
+  ],
+  "sha256": "f8b94b03f66c5bea85a72f5ffc1fd829f93cdfb5ffb49050e35b6c6bed10ebea",
+  "corners": [
+    [
+      161,
+      43
+    ],
+    [
+      375,
+      75
+    ],
+    [
+      375,
+      182
+    ],
+    [
+      163,
+      250
+    ]
+  ],
+  "baseline": {
+    "lsd": [
+      [
+        154.85302734375,
+        42.12300491333008
+      ],
+      [
+        377.1295471191406,
+        74.61549377441406
+      ],
+      [
+        378.1234436035156,
+        180.62501525878906
+      ],
+      [
+        157.6244354248047,
+        244.38185119628906
+      ]
+    ],
+    "hough": [
+      [
+        81.4408187866211,
+        130.35414123535156
+      ],
+      [
+        374.5,
+        128.64035034179688
+      ],
+      [
+        374.5,
+        182.5
+      ],
+      [
+        17.440000534057617,
+        220.5800018310547
+      ]
+    ],
+    "both": [
+      [
+        154.85302734375,
+        42.12300491333008
+      ],
+      [
+        377.1295471191406,
+        74.61549377441406
+      ],
+      [
+        378.1234436035156,
+        180.62501525878906
+      ],
+      [
+        157.6244354248047,
+        244.38185119628906
+      ]
+    ]
+  }
+},
+{
+  "photo": "5.jpg",
+  "credit": "ITSA Goal Posts Ltd",
+  "source": "https://www.itsagoal.net/product/steel-football-goalposts-nut-bolt-steel-24-x-8-76mm-tube/",
+  "image": "https://www.itsagoal.net/wp-content/uploads/2013/07/football-goalposts-basic-nut-bolt-steel-24-x-8-76mm-tube-goalpost.jpg",
+  "size": [
+    612,
+    363
+  ],
+  "sha256": "350eb8bf21cbd2e6ee0e99a5ab9b8f8025bcfe7d4f5a2f6f97db0eba935fdb3e",
+  "corners": [
+    [
+      71,
+      102
+    ],
+    [
+      385,
+      53
+    ],
+    [
+      379,
+      315
+    ],
+    [
+      73,
+      239
+    ]
+  ],
+  "baseline": {
+    "lsd": "not_found",
+    "hough": [
+      [
+        72.5,
+        97.5429458618164
+      ],
+      [
+        384.5,
+        47.77607345581055
+      ],
+      [
+        384.5,
+        94.5
+      ],
+      [
+        72.5,
+        208.0
+      ]
+    ],
+    "both": [
+      [
+        66.5647964477539,
+        98.48966217041016
+      ],
+      [
+        393.73291015625,
+        46.303340911865234
+      ],
+      [
+        391.30242919921875,
+        101.89302825927734
+      ],
+      [
+        67.3526382446289,
+        236.8936309814453
+      ]
+    ]
+  }
+}
+]

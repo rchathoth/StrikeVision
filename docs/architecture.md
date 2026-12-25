@@ -8,9 +8,16 @@ StrikeVision is organized as a Python package with a thin command-line adapter a
 src/strikevision/
 ├── cli.py                 # CLI parsing and user-facing errors
 ├── workflows/             # Coordinates end-to-end use cases
+│   ├── ball.py            # Photo review and streaming video observations
 │   ├── inspection.py      # Current video inspection workflow
-│   └── goal.py            # Load a photo and write optional review images
-├── detection/goal.py      # Extract lines and propose an opening
+│   ├── goal.py            # Load a photo and write optional review images
+│   └── goal_video.py      # Sample a video and combine goal observations
+├── detection/
+│   ├── ball.py            # YOLO inference and circle fitting
+│   ├── goal.py            # Extract, validate and rank candidate openings
+│   ├── edges.py           # Merge segments and measure edge support
+│   ├── refine.py          # Find inside edges, fit lines and follow posts
+│   └── consensus.py       # Compare openings across sampled frames
 ├── ingestion/             # Read source media and preserve source timing/coordinates
 ├── schemas/               # Stable, JSON-compatible inputs and outputs
 └── visualization/         # Debug artifacts for development and validation
@@ -71,12 +78,19 @@ This is a direction, not a requirement to pre-create empty modules. Add a capabi
 
 Keep dependencies flowing inward from workflows to components. Components should not import the CLI or one another's concrete internals; pass typed records through narrow interfaces. Tests should cover each component in isolation and workflow behavior with synthetic inputs. Keep model weights, downloaded assets, recordings, and generated reports out of `src/`.
 
-## Following a photo through the code
+## Following a goal through the code
 
-1. `cli.py` parses the photo path, detector choice and optional debug folder. Each command imports its own workflow on demand to keep OpenCV and PyAV in separate CLI processes on macOS.
-2. `workflows/goal.py` applies EXIF orientation and passes the upright RGB array to the detector. It also handles the two optional PNG overlays and JSON file.
-3. `detection/goal.py` extracts line segments at full and half resolution. It maps them back to upright pixels, intersects potential crossbars with two posts and groups similar outlines. Relative area contributes 60% of the ranking and centrality contributes 40%. A score gap under 0.05 between the two leading proposals yields an ambiguous result. These thresholds are experimental.
-4. `schemas/goal.py` defines the shared result format. The detector returns this record and the original segments to the workflow. Rendering never feeds back into detection.
-5. `tests/test_goal.py` runs the installed command on generated scenes in isolated processes. `tests/test_video.py` covers the separate video path.
+1. `cli.py` parses the command and imports the selected workflow. `workflows/goal.py` applies EXIF orientation to a photo. For video, `ingestion/video.py` counts decoded frames, checks for geometry changes and converts selected frames to upright RGB on a second pass. `workflows/goal_video.py` sends one sample at a time to a reusable worker so OpenCV and PyAV load in separate processes on macOS.
+2. `detection/goal.py` extracts native and half-scale segments. `detection/edges.py` merges collinear fragments and measures directional gradients. The blue channel helps where a shaded post has similar luminance to grass. A short lower post can support a missing upper section only when gradients corroborate the proposed extension.
+3. `detection/refine.py` searches for parallel edges enclosing a uniform strip, then fits the inside edge using deterministic RANSAC and least squares. An unreliable fit leaves the initial line in place. Post extensions follow edge or color evidence until a gap. The top corners come from intersections. Lower corners are visible endpoint estimates.
+4. `detection/goal.py` rejects weak or implausible outlines, including posts with insufficient support near the base. Each boundary needs 80% support. Quality combines the weakest support (80%) with the fraction of paired edges (20%) and penalizes divergent posts. A quality below 0.60 disqualifies a proposal. After grouping similar outlines, quality multiplies a weighted sum of relative area (60%) and centrality (40%). A score gap below 0.05 means ambiguous. These are experimental heuristics, not probabilities.
+5. `schemas/goal.py` holds the photo, sample and video contracts. For video, `detection/consensus.py` compares the worst corner separation against 5.5% of the smaller mean post height with a three-pixel floor. A majority cluster needs at least three frames. A repeated alternative cluster or sustained shift can invalidate it. Only sampled goal coordinates inform this check.
+6. `tests/test_goal.py` exercises line fitting and the photo CLI. `tests/test_goal_video.py` covers consensus and the video CLI. `tests/test_video.py` covers ingestion. `benchmarks/evaluate.py` uses the manually labeled cases in `benchmarks/goals.json` independently of the test suite. Source images and generated results stay under ignored `debug/`.
+
+## Ball observations
+
+`workflows/ball.py` runs photo inference directly and reuses a spawned worker for video to isolate OpenCV from PyAV. It emits `schemas/ball.py` records in decoding order, including empty frames.
+
+`detection/ball.py` letterboxes upright RGB, selects COCO sports ball predictions, maps boxes back to source pixels and suppresses duplicates. For sufficiently large, round, unclipped boxes it samples color gradients along 96 rays at half-pixel intervals. Iterative least squares rejects outliers. A fit needs support in all eight sectors. Confidence describes the detector alone. All thresholds are experimental. Evaluate center error, diameter error and measurement coverage separately by apparent size on labeled sessions.
 
 When adding files, list every new project file in the handoff and explain its role and how it connects to existing modules.

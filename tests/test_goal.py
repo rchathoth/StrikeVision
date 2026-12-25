@@ -35,7 +35,14 @@ def run_goal(tmp_path, structures, method="lsd"):
     )
     report = json.loads(result.stdout)
     assert report == json.loads((debug / "goal.json").read_text())
-    for name in ("segments.png", "opening.png"):
+    diagnostics = json.loads((debug / "diagnostics.json").read_text())
+    attempts = diagnostics["attempts"]
+    assert sum("score" in a for a in attempts) == report["candidate_count"]
+    if report["opening"]:
+        (selected,) = [a for a in attempts if a["decision"] == "selected"]
+        assert selected["quad"] == list(report["opening"].values())
+        assert all(edge["support"] >= 0.80 for edge in selected["boundaries"])
+    for name in ("segments.png", "opening.png", "merged.png", "candidates.png"):
         with Image.open(debug / name) as overlay:
             assert overlay.size == image.size
     return report
@@ -75,3 +82,57 @@ def test_ambiguous(tmp_path):
     report = run_goal(tmp_path, structures)
     assert report["status"] == "ambiguous"
     assert report["opening"] is None
+
+
+def test_fragmented_frame(tmp_path):
+    parts = [
+        [(100, 300), (100, 120), (235, 120)],
+        [(252, 120), (389, 120)],
+        [(405, 120), (540, 120), (540, 196)],
+        [(540, 210), (540, 300)],
+    ]
+    report = run_goal(tmp_path, parts)
+    assert report["status"] == "candidate"
+    np.testing.assert_allclose(
+        list(report["opening"].values()),
+        [(104, 124), (536, 124), (536, 300), (104, 300)],
+        atol=6,
+    )
+
+
+def test_unsupported_gap(tmp_path):
+    parts = [[(100, 300), (100, 120), (240, 120)], [(400, 120), (540, 120), (540, 300)]]
+    assert run_goal(tmp_path, parts)["status"] == "not_found"
+
+
+def test_refinement(tmp_path):
+    run_goal(tmp_path, [FRONT])
+    data = json.loads((tmp_path / "debug" / "diagnostics.json").read_text())
+    selected = next(a for a in data["attempts"] if a["decision"] == "selected")
+    for edge in selected["boundaries"]:
+        assert 5 <= edge["thickness_px"] <= 11
+        assert edge["fit_inliers"] > 50
+
+
+@pytest.mark.parametrize(
+    "points",
+    [
+        [(200, 310), (200, 80), (310, 80), (310, 310)],
+        [(100, 420), (100, 120), (540, 120), (540, 420)],
+        [(100, 350), (100, 120), (540, 120), (540, 160)],
+    ],
+)
+def test_implausible_or_clipped(tmp_path, points):
+    assert run_goal(tmp_path, [points])["opening"] is None
+
+
+def test_line_refinement_excludes_outliers():
+    from strikevision.detection.refine import robust_fit
+
+    positions = np.arange(100)
+    offsets = 0.01 * positions - 0.3
+    offsets[::4] += 5
+    fit, count = robust_fit(positions, offsets)
+    assert count == 75
+    np.testing.assert_allclose(fit, [-0.3, 0.01], atol=1e-8)
+    assert robust_fit(positions[:4], offsets[:4]) is None

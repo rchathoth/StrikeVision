@@ -196,7 +196,7 @@ Dependency versions and exact interfaces remain open.
 
 ### Component 2 — Goal detection
 
-**Status: Currently designing. Approach A (classical CV first) is confirmed. Edge and line extraction design is confirmed. Candidate generation and ranking have a proposed baseline below.**
+**Status** — Classical photo localization and stationary video consensus are implemented. See [the architecture](architecture.md) for current behavior. The development set contains five front-diagonal photographs. Field validation remains open.
 
 #### Objective
 
@@ -223,7 +223,7 @@ The proposed initial workflow:
 6. Combine consistent detections across multiple frames to reduce noise and temporary occlusion.
 7. Return the corner observations with confidence/quality information and an explicit failure state if ambiguous.
 
-The extraction design below is agreed. Candidate ranking, corner refinement, temporal aggregation, confidence and failure criteria remain open.
+The extraction design below is agreed. The initial ranking, corner refinement, aggregation and failure criteria need independent validation.
 
 Because the camera is stationary, goal detection does not need to run on every frame. Multiple independent observations can produce a refined goal estimate and potentially help identify camera movement or inconsistent frames.
 
@@ -276,7 +276,9 @@ Values above are illustrative, not measured outputs. Goal detection itself does 
 
 #### Validation direction
 
-Use manually labeled goal-opening corners on representative supported footage as evaluation reference points. Test different goal designs, distances, behind/diagonal views, lighting, clutter, and transient occlusions. Evaluate geometric corner error, detection success/coverage, and downstream calibration impact. Manual labels are for development and testing, not a user requirement.
+For the primary photo benchmark, use documented full-size goals (7.32 × 2.44 m or 24 × 8 ft) photographed from the field, looking into the opening. Include the entire goal, both post bases and the full crossbar. Straight-on and front-diagonal views qualify. Exclude rear views, crops, hidden corners and uncertain sizes from primary results. Record the source and size evidence for each photo.
+
+Use manually labeled goal-opening corners on representative supported footage as evaluation reference points. Test different goal designs, distances, straight-on and diagonal views from behind the shooter, lighting, clutter, and transient occlusions. Evaluate geometric corner error, detection success/coverage, and downstream calibration impact. Manual labels are for development and testing, not a user requirement.
 
 ### Detection, tracking and shot segmentation (agreed baseline, validation pending)
 
@@ -375,8 +377,8 @@ This is the intended capability layout as components are implemented. The curren
 | Component | Status | Key decisions remaining |
 |---|---|---|
 | 1. Video ingestion | Design agreed | Exact data types/interfaces, supported formats, orientation/timebase policy, dependency versions, tests |
-| 2. Goal detection | Extraction agreed, ranking proposed | Candidate geometry and ranking, corner refinement, frame sampling/aggregation, confidence/failure criteria, evaluation data |
-| 3. Ball detection | Baseline agreed | YOLO variant and fine-tuning data if needed, center/radius estimation, blur/occlusion, detection confidence |
+| 2. Goal detection | Classical baseline implemented | Candidate geometry and ranking, corner refinement, frame sampling/aggregation, confidence/failure criteria, evaluation data |
+| 3. Ball detection | YOLO11n and circle fit implemented, field validation pending | YOLO variant and fine-tuning data if needed, center/radius estimation, blur/occlusion, detection confidence |
 | 4. Player detection and pose | Baseline agreed | Landmark confidence and kicking-foot attribution thresholds |
 | 5. Automatic spatial calibration | Baseline agreed | Lens model, parameter bounds, ambiguity thresholds and validation |
 | 6. Object tracking | Baseline agreed | Temporal association, motion prediction, occlusion recovery, smoothing, multi-pass offline refinement |
@@ -418,7 +420,7 @@ Use diverse camera positions, field/goal backgrounds, distances, frame rates, re
 - [x] Shot metrics, session aggregation and output direction agreed (9, 10).
 - [x] Stack, repository layout, build order and validation plan agreed.
 - [x] Project foundation, video ingestion and debugging tools (synthetic tests).
-- [ ] Validate ingestion on real recordings and begin goal detection.
+- [ ] Validate ingestion and goal detection on real shooting sessions.
 - [ ] Validate Component 2 ranking, refinement, sampling and failure criteria.
 - [ ] Finalize interfaces and assemble the reference dataset.
 - [ ] Implement and validate the engine.

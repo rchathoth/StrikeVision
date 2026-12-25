@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import numpy as np
@@ -9,7 +10,8 @@ from strikevision.detection.goal import Method, detect_goal
 def inspect_goal(photo: Path, method: Method, debug: Path | None = None):
     with Image.open(photo) as source:
         image = ImageOps.exif_transpose(source).convert("RGB")
-    report, segments = detect_goal(np.asarray(image), method)
+    diagnostics = {} if debug else None
+    report, segments = detect_goal(np.asarray(image), method, diagnostics=diagnostics)
     if debug:
         debug.mkdir(parents=True, exist_ok=False)
         lines = image.copy()
@@ -21,6 +23,26 @@ def inspect_goal(photo: Path, method: Method, debug: Path | None = None):
                 width=2,
             )
         lines.save(debug / "segments.png")
+        stages = image.copy()
+        pen = ImageDraw.Draw(stages)
+        for group, color in [("bars", "orange"), ("posts", "cyan")]:
+            for a, b in diagnostics[group]:
+                pen.line([tuple(a), tuple(b)], fill=color, width=2)
+        stages.save(debug / "merged.png")
+        candidates = image.copy()
+        pen = ImageDraw.Draw(candidates)
+        for item in sorted(diagnostics["attempts"], key=lambda a: a.get("score", 0)):
+            if "score" in item:
+                corners = [tuple(p) for p in item["quad"]]
+                pen.line(
+                    corners + corners[:1],
+                    fill="lime" if item["decision"] == "selected" else "orange",
+                    width=2,
+                )
+        candidates.save(debug / "candidates.png")
+        (debug / "diagnostics.json").write_text(
+            json.dumps(diagnostics, indent=2) + "\n"
+        )
         pen = ImageDraw.Draw(image)
         if report.opening:
             corners = report.opening.polygon()

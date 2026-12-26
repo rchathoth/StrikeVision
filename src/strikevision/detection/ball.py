@@ -13,43 +13,159 @@ ANGLES = np.arange(96) * (2 * np.pi / 96)
 RAYS = np.column_stack((np.cos(ANGLES), np.sin(ANGLES)))
 
 
-def _fit_boundary(rgb, center, radius):
-    # Sample across the expected contour. Color differences also capture
-    # boundaries with similar luminance on the ball and the grass.
-    distances = np.arange(0.65 * radius - 1, 1.35 * radius + 1, 0.5)
-    coords = center + RAYS[:, None, :] * distances[None, :, None]
-    profiles = cv2.remap(
+def _profiles(rgb, center, distances):
+    coords = center + RAYS[:, None] * distances[None, :, None]
+    return cv2.remap(
         rgb,
         coords.astype(np.float32),
         None,
         cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_REPLICATE,
     ).astype(float)
-    gradient = np.linalg.norm(profiles[:, 4:] - profiles[:, :-4], axis=2)
-    prior = np.exp(-0.5 * ((distances[2:-2] - radius) / (0.12 * radius)) ** 2)
-    interior = gradient[:, 1:-1]
-    local = (interior >= gradient[:, :-2]) & (interior > gradient[:, 2:])
-    peaks = 1 + (interior * prior[1:-1] * local).argmax(axis=1)
-    points = center + RAYS * distances[peaks + 2, None]
-    strong = local.any(axis=1) & (gradient[np.arange(len(peaks)), peaks] >= 65)
-    offsets = points - center
-    keep = strong
-    # Iteratively reject rays that hit internal panels or background clutter.
-    tolerance = max(1.0, 0.04 * radius)
-    for margin in (2 * tolerance, tolerance, tolerance):
+
+
+def _chroma_ellipse(rgb, center, radius):
+    """Locate the silhouette when the pitch has a distinct, consistent hue."""
+    distances = np.arange(0.15 * radius, 1.65 * radius, 0.25)
+    profiles = _profiles(rgb, center, distances)
+    # Project color onto the difference between ball and background, removing
+    # brightness first. A dark panel and a white panel have similar chroma.
+    chroma = profiles - profiles.mean(axis=2, keepdims=True)
+    inside, outside = distances < 0.5 * radius, distances > 1.45 * radius
+    ball = np.median(chroma[:, inside], axis=(0, 1))
+    axis = np.median(chroma[:, outside], axis=(0, 1)) - ball
+    if np.linalg.norm(axis) < 30:
+        return None
+    fraction = (chroma - ball) @ axis / (axis @ axis)
+    inner = np.median(fraction[:, inside], axis=1)
+    outer = np.median(fraction[:, outside], axis=1)
+    supported = (inner < 0.25) & (outer > 0.75)
+    if supported.sum() < 68:
+        return None
+
+    def crossing(level):
+        above = fraction >= np.asarray(level).reshape(-1, 1)
+        j = np.maximum(1, above.argmax(axis=1))
+        rows = np.arange(len(RAYS))
+        lo, hi = fraction[rows, j - 1], fraction[rows, j]
+        step = np.clip((level - lo) / np.maximum(hi - lo, 1e-6), 0, 1)
+        return distances[j - 1] + 0.25 * step
+
+    # A cast shadow reduces the color amplitude just outside the contour.
+    # Estimate its attenuation from local versus distant background luma.
+    luma = profiles @ [0.299, 0.587, 0.114]
+    j = np.rint((crossing(0.5) + 1 - distances[0]) / 0.25).astype(int)
+    indices = np.clip(j[:, None] + np.arange(-2, 3), 0, len(distances) - 1)
+    near = np.median(np.take_along_axis(luma, indices, axis=1), axis=1)
+    far = np.median(luma[:, outside], axis=1)
+    attenuation = np.clip(near / np.maximum(far, 1), 0.45, 1)
+    edge = crossing((inner + attenuation) / 2)
+    supported &= (edge > 0.5 * radius) & (edge < 1.45 * radius)
+    supported &= crossing(0.75) - crossing(0.25) < 3.5
+    points = RAYS * edge[:, None]
+    # Clip outliers by distance to the fitted ellipse. A sphere projects
+    # to an ellipse off axis, and the solver consumes the equal-area diameter.
+    keep = supported
+    for margin in (2, 1.3, 1, 1):
         if keep.sum() < 60:
             return None
-        inliers = offsets[keep]
-        matrix = np.column_stack((2 * inliers, np.ones(len(inliers))))
-        fit = np.linalg.lstsq(matrix, (inliers**2).sum(axis=1), rcond=None)[0]
-        shift = fit[:2]
-        r = np.sqrt(max(0, fit[2] + shift @ shift))
-        residual = np.abs(np.linalg.norm(offsets - shift, axis=1) - r)
-        keep = strong & (residual <= margin)
-    # Require evidence around the circumference, not just one arc.
+        try:
+            shift, axes, angle = cv2.fitEllipseDirect(points[keep].astype(np.float32))
+        except cv2.error:
+            return None
+        if min(axes) <= 0 or not np.isfinite([*shift, *axes, angle]).all():
+            return None
+        rotation = cv2.getRotationMatrix2D((0, 0), angle, 1)[:, :2]
+        normalized = (points - shift) @ rotation.T * 2 / axes
+        residual = abs(np.linalg.norm(normalized, axis=1) - 1) * np.mean(axes) / 2
+        keep = supported & (residual <= margin * max(1, 0.04 * radius))
+    diameter = np.sqrt(np.prod(axes))
     if (
-        keep.sum() < 68
-        or keep.reshape(8, -1).sum(axis=1).min() < 4
+        not _distributed(keep)
+        or max(axes) > 1.25 * min(axes)
+        or np.linalg.norm(shift) > 0.25 * radius
+        or abs(diameter / 2 - radius) > 0.2 * radius
+    ):
+        return None
+    return center + shift, diameter
+
+
+def _distributed(keep):
+    """Require support around the circumference, not just one arc."""
+    sectors = keep.reshape(8, -1).sum(axis=1)
+    return (
+        keep.sum() >= 68
+        and sectors.min() >= 2
+        and (sectors + np.roll(sectors, 1)).min() >= 8
+    )
+
+
+def _fit_boundary(rgb, center, radius):
+    # Sample across the expected contour. Color differences also capture
+    # boundaries with similar luminance on the ball and the grass.
+    distances = np.arange(0.5 * radius - 1, 1.45 * radius + 1, 0.5)
+    profiles = _profiles(rgb, center, distances)
+    gradient = np.linalg.norm(profiles[:, 4:] - profiles[:, :-4], axis=2)
+    prior = np.exp(-0.5 * ((distances[2:-2] - radius) / (0.21 * radius)) ** 2)
+    interior = gradient[:, 1:-1]
+    local = (interior >= gradient[:, :-2]) & (interior > gradient[:, 2:])
+    # A panel can have more contrast than the silhouette. Prefer transitions
+    # into the local background sampled farther out on the same ray.
+    exterior = np.median(profiles[:, -4:], axis=1, keepdims=True)
+    difference = np.linalg.norm(profiles[:, 5:-1] - exterior, axis=2)
+    score = interior * prior[1:-1] / (1 + difference / 220)
+
+    def edge_points(weights):
+        peaks = 1 + weights.argmax(axis=1)
+        rows = np.arange(len(peaks))
+        a, b, c = (gradient[rows, peaks + i] for i in (-1, 0, 1))
+        # Parabolic interpolation on the half-pixel grid.
+        offset = 0.25 * (c - a) / np.maximum(2 * b - a - c, 1)
+        return RAYS * (distances[peaks + 2] + offset)[:, None], local.any(axis=1) & (
+            b >= 65
+        )
+
+    offsets, strong = edge_points(score * local)
+    # Seed from well-separated triplets so a shadow on one arc cannot
+    # pull the entire initial circle down. Score at most one edge per ray.
+    tolerance = max(1.0, 0.04 * radius)
+    triples = (np.arange(96)[:, None] + [0, 26, 61]) % 96
+    pts = offsets[triples[strong[triples].all(axis=1)]]
+    if not len(pts):
+        return None
+    design = np.concatenate((2 * pts, np.ones((*pts.shape[:2], 1))), axis=2)
+    fit = np.linalg.solve(design, (pts**2).sum(axis=2, keepdims=True))[:, :, 0]
+    shifts = fit[:, :2]
+    sizes = np.sqrt(np.maximum(0, fit[:, 2] + (shifts**2).sum(axis=1)))
+    # Compare hypotheses against *all* strong peaks, so an internal panel
+    # selected in the first pass does not suppress a true outer edge.
+    rows, cols = np.nonzero(local & (interior >= 65))
+    points = RAYS[rows] * distances[cols + 3, None]
+    errors = np.linalg.norm(points - shifts[:, None], axis=2) - sizes[:, None]
+    votes = np.maximum(0, 1 - (errors / (1.5 * tolerance)) ** 2)
+    _, starts = np.unique(rows, return_index=True)
+    support = np.maximum.reduceat(votes, starts, axis=1)
+    best = support.sum(axis=1).argmax()
+    shift, r = shifts[best], sizes[best]
+    # Revisit all local peaks near the initial fit, including weaker
+    # transitions between a dark panel and the shadow below the ball.
+    along = RAYS @ shift
+    expected = along + np.sqrt(np.maximum(0, r**2 - shift @ shift + along**2))
+    proximity = np.abs(distances[3:-3] - expected[:, None])
+    weights = np.minimum(interior, 150) * local / (1 + (proximity / tolerance) ** 2)
+    offsets, strong = edge_points(weights)
+    for margin in (1.5 * tolerance, tolerance, tolerance):
+        delta = offsets - shift
+        radii = np.linalg.norm(delta, axis=1)
+        keep = strong & (np.abs(radii - r) <= margin) & (radii > 0)
+        if keep.sum() < 60:
+            return None
+        jac = np.column_stack((delta[keep] / radii[keep, None], np.ones(keep.sum())))
+        correction = np.linalg.lstsq(jac, radii[keep] - r, rcond=None)[0]
+        shift += correction[:2]
+        r += correction[2]
+    if (
+        not _distributed(keep)
         or np.linalg.norm(shift) > 0.25 * radius
         or abs(r - radius) > 0.2 * radius
     ):
@@ -70,11 +186,16 @@ def measure_ball(rgb, box, confidence):
     elif max(width, height) > 1.25 * min(width, height):
         reason = "elongated"
     else:
-        fit = _fit_boundary(rgb, center, (width + height) / 4)
-        reason = "weak_boundary"
-        if fit is not None:
-            center, diameter = fit
+        radius = (width + height) / 4
+        fit = _chroma_ellipse(rgb, center, radius)
+        reason = "ellipse"
+        if fit is None:
+            fit = _fit_boundary(rgb, center, radius)
             reason = "circle"
+        if fit is None:
+            reason = "weak_boundary"
+        else:
+            center, diameter = fit
     return BallCandidate(
         box_xyxy=box,
         confidence=confidence,

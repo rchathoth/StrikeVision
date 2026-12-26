@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from strikevision.detection.edges import EdgeMap, supported_lines
-from strikevision.detection.refine import intersection, refine, unit
+from strikevision.detection.refine import intersection, localize, refine, unit
 from strikevision.schemas import GoalReport, Method, Opening
 
 
@@ -177,7 +177,8 @@ def _proposals(bars, posts, edges, diagnostics):
     return proposals
 
 
-def _rank(proposals, w, h):
+def _rank(proposals, edges):
+    h, w = edges.gx.shape
     # Prefer continuous paired edges over a tighter but truncated outline.
     unique = []
     for quality, error, area, quad, attempt in sorted(
@@ -212,8 +213,17 @@ def _rank(proposals, w, h):
         report.status = "ambiguous"
     else:
         report.status = "candidate"
+        measured = localize(edges, quad)
+        if (
+            np.all(measured >= 2)
+            and np.all(measured < [w - 2, h - 2])
+            and cv2.isContourConvex(np.float32(measured))
+            and plausible(measured)
+        ):
+            quad = measured
         report.opening = Opening.from_polygon(quad)
         if attempt is not None:
+            attempt["quad"] = quad.tolist()
             attempt["decision"] = "selected"
     return report
 
@@ -247,4 +257,4 @@ def detect_goal(
             posts=np.asarray(posts).tolist(),
         )
     proposals = _proposals(bars, posts, edges, diagnostics)
-    return _rank(proposals, w, h), raw
+    return _rank(proposals, edges), raw

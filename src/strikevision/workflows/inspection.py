@@ -1,6 +1,8 @@
 from collections import Counter
 from pathlib import Path
 
+from ..calibration.intrinsics import estimate_intrinsics
+from ..ingestion.camera import read_camera_metadata
 from ..ingestion.video import frames, open_video
 from ..schemas import VideoReport
 from ..visualization import debug_writer
@@ -11,11 +13,7 @@ def inspect_video(
 ) -> VideoReport:
     with open_video(path, local=True) as (source, stream):
         rate = stream.base_rate or stream.average_rate
-        tags = source.metadata | stream.metadata
-        keys = ("camera", "make", "model", "lens", "focal")
-        camera = {
-            k: v for k, v in tags.items() if any(key in k.lower() for key in keys)
-        }
+        camera = read_camera_metadata(path, source, stream)
         issues = Counter()
         with debug_writer(debug, stream.average_rate or rate) as write:
             for frame in frames(source, stream, fixed=True):
@@ -38,7 +36,16 @@ def inspect_video(
             width=width,
             height=height,
             rotation_ccw=frame.rotation_ccw,
-            camera=camera,
+            camera=camera.tags,
+            physical_focal_length_mm=camera.physical_focal_length_mm,
+            focal_length_35mm_equivalent_mm=camera.focal_length_35mm_equivalent_mm,
+            intrinsics=estimate_intrinsics(
+                width,
+                height,
+                focal_length_35mm_equivalent_mm=camera.focal_length_35mm_equivalent_mm,
+                rotation_ccw=frame.rotation_ccw,
+                sample_aspect_ratio=stream.sample_aspect_ratio,
+            ),
             duration_s=float(stream.duration * stream.time_base)
             if stream.duration is not None
             else None,

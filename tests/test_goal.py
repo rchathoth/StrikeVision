@@ -217,3 +217,19 @@ def test_goal_video_cli(tmp_path, move):
     else:
         assert report["agreeing_frames"] == [0, 3, 9, 12]
         assert_front(report)
+
+
+def test_subpixel_opening_and_post_feet(tmp_path):
+    # Integer pixel centers place the ideal color transitions half a pixel out.
+    image = Image.new("RGB", (640, 400), (40, 110, 20))
+    draw = ImageDraw.Draw(image)
+    for box in [(100, 100, 107, 301), (532, 100, 539, 301), (100, 100, 539, 107)]:
+        draw.rectangle(box, fill="white")
+    path = tmp_path / "flat.png"
+    image.save(path)
+    result = goal_cli(tmp_path / "debug", "goal", path)
+    np.testing.assert_allclose(
+        list(result["opening"].values()),
+        [(107.5, 107.5), (531.5, 107.5), (531.5, 301.5), (107.5, 301.5)],
+        atol=0.1,
+    )

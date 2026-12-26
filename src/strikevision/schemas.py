@@ -12,14 +12,43 @@ class Method(StrEnum):
     both = "both"
 
 
+MatrixRow = tuple[float, float, float]
+
+
+class EstimatedIntrinsics(BaseModel):
+    status: Literal["estimated"] = "estimated"
+    method: Literal["35mm_equivalent_diagonal", "joint"] = "35mm_equivalent_diagonal"
+    width: int
+    height: int
+    matrix: tuple[MatrixRow, MatrixRow, MatrixRow]
+
+
+class UnavailableIntrinsics(BaseModel):
+    status: Literal["unavailable"] = "unavailable"
+    reason: Literal[
+        "missing_35mm_equivalent",
+        "invalid_focal_length",
+        "unsupported_rotation",
+        "invalid_pixel_aspect_ratio",
+    ]
+    matrix: None = None
+
+
 class VideoReport(BaseModel):
-    schema_version: str = "1.0"
+    schema_version: str = "1.2"
     format: str
     codec: str
     width: int
     height: int
     rotation_ccw: int
     camera: dict[str, str]
+    physical_focal_length_mm: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False
+    )
+    focal_length_35mm_equivalent_mm: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False
+    )
+    intrinsics: EstimatedIntrinsics | UnavailableIntrinsics | None = None
     duration_s: float | None
     time_base: str
     nominal_fps: float | None
@@ -63,17 +92,126 @@ class GoalSample(BaseModel):
     detection: GoalReport | None  # A corrupt sample has no detection.
 
 
+GoalConsensusStatus = Literal[
+    "candidate", "ambiguous", "not_found", "insufficient_evidence", "unstable"
+]
+
+
 class VideoGoalReport(BaseModel):
     schema_version: str = "1.0"
     width: int
     height: int
-    status: Literal[
-        "candidate", "ambiguous", "not_found", "insufficient_evidence", "unstable"
-    ]
+    status: GoalConsensusStatus
     opening: Opening | None = None
     samples: list[GoalSample]
     agreeing_frames: list[int] = []
     max_deviation_px: float | None = None
+
+
+class CameraPose(BaseModel):
+    position_m: MatrixRow
+    forward: MatrixRow
+    rotation_cv: tuple[MatrixRow, MatrixRow, MatrixRow]
+    translation_cv_m: MatrixRow
+    reprojection_rmse_px: float
+
+
+class PoseEstimate(BaseModel):
+    status: Literal["estimated", "ambiguous", "unavailable"]
+    reason: (
+        Literal[
+            "missing_intrinsics",
+            "missing_opening",
+            "invalid_opening",
+            "invalid_intrinsics",
+            "solver_failed",
+            "no_physical_solution",
+            "high_reprojection_error",
+            "competing_poses",
+        ]
+        | None
+    ) = None
+    pose: CameraPose | None = None
+    alternatives: list[CameraPose] = Field(default_factory=list)
+
+
+class CalibrationReport(BaseModel):
+    schema_version: str = "1.1"
+    goal_width_m: float = Field(gt=0, allow_inf_nan=False)
+    goal_height_m: float = Field(gt=0, allow_inf_nan=False)
+    goal_status: GoalConsensusStatus
+    opening: Opening | None
+    intrinsics: EstimatedIntrinsics | UnavailableIntrinsics
+    solution: PoseEstimate
+    corner_jitter_px: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+class DistanceEstimate(BaseModel):
+    status: Literal["estimated", "unavailable"]
+    reason: (
+        Literal[
+            "ambiguous_pose",
+            "missing_pose",
+            "missing_intrinsics",
+            "no_stationary_ball",
+            "invalid_center",
+            "invalid_geometry",
+            "near_horizon",
+            "behind_camera",
+            "outside_field",
+            "joint_fit_failed",
+            "high_uncertainty",
+        ]
+        | None
+    ) = None
+    origin_m: MatrixRow | None = None
+    distance_m: float | None = None
+    pixel_sensitivity_m: float | None = None
+    distance_std_m: float | None = None
+
+
+class StationaryBall(BaseModel):
+    first_frame: int
+    last_frame: int
+    center: Point
+    diameter_px: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    circle_count: int = Field(default=0, ge=0)
+    ellipse_count: int = Field(default=0, ge=0)
+
+
+class JointCalibration(BaseModel):
+    status: Literal["estimated", "unavailable", "ambiguous"]
+    reason: (
+        Literal[
+            "missing_calibration",
+            "no_stationary_ball",
+            "no_reliable_diameter",
+            "invalid_observation",
+            "inconsistent_geometry",
+            "competing_poses",
+            "ill_conditioned",
+        ]
+        | None
+    ) = None
+    observations: list[StationaryBall] = Field(default_factory=list)
+    shots: list[DistanceEstimate] = Field(default_factory=list)
+    pose: CameraPose | None = None
+    intrinsics: EstimatedIntrinsics | None = None
+    radial_k1: float | None = None
+    radial_k1_std: float | None = None
+    focal_scale_std: float | None = None
+    camera_position_std_m: MatrixRow | None = None
+    diameter_residuals_px: list[float | None] = Field(default_factory=list)
+    confidence: float | None = Field(default=None, ge=0, le=1)
+
+
+class DistanceReport(BaseModel):
+    schema_version: str = "1.1"
+    calibration: CalibrationReport
+    ball_diameter_m: float
+    stationary_ball: StationaryBall | None
+    shot: DistanceEstimate
+    joint: JointCalibration | None = None
 
 
 class BallCandidate(BaseModel):
@@ -81,7 +219,9 @@ class BallCandidate(BaseModel):
     confidence: float = Field(ge=0, le=1)
     center: Point
     diameter_px: float | None = Field(gt=0)
-    measurement: Literal["circle", "too_small", "clipped", "elongated", "weak_boundary"]
+    measurement: Literal[
+        "ellipse", "circle", "too_small", "clipped", "elongated", "weak_boundary"
+    ]
 
 
 class BallFrame(BaseModel):

@@ -115,3 +115,58 @@ def test_scaled_model_back_projection(tmp_path, monkeypatch, size):
     assert net.setInput.call_args.args[0].shape == (1, 3, size, size)
     assert ball.center == pytest.approx((480, 540))
     assert ball.box_xyxy == pytest.approx((420, 480, 540, 600))
+
+
+@pytest.mark.parametrize("radius", [8.7, 13.9, 26.2])
+def test_subpixel_silhouette_with_inset_panel(radius):
+    y, x = np.mgrid[:120, :120]
+    center = np.array([58.6, 60.35])
+    mask = np.clip(radius + 0.5 - np.hypot(x - center[0], y - center[1]), 0, 1)
+    rgb = mask[:, :, None] * 230 + (1 - mask[:, :, None]) * [49, 148, 76]
+    rgb[((x - 58) ** 2 + (y - 60) ** 2) < (0.66 * radius) ** 2] = 25
+    proposal = center + [radius * 0.13, -radius * 0.14]
+    box = (*proposal - 1.1 * radius, *proposal + 1.1 * radius)
+    ball = measure_ball(rgb.astype("uint8"), box, 0.8)
+    assert ball.center == pytest.approx(center, abs=0.1)
+    assert ball.diameter_px == pytest.approx(2 * radius, abs=0.1)
+
+
+def test_tile_retry_suppresses_duplicates_and_preserves_competitors(monkeypatch):
+    from strikevision.workflows import ball
+
+    rgb = np.zeros((200, 320, 3), np.uint8)
+    detector = Mock()
+    monkeypatch.setattr(ball, "_detector", lambda *a: detector)
+
+    def candidate(x):
+        return measure_ball(rgb, (x - 10, 80, x + 10, 100), 0.9)
+
+    detector.detect.side_effect = [
+        [],
+        [candidate(150)],
+        [candidate(30), candidate(120)],
+    ]
+    found = ball._detect(rgb, None, 0.3, 640, 200)
+    assert [b.center for b in found] == [(150, 90), (240, 90)]
+    assert detector.detect.call_args.kwargs == {"threshold": 0.3}
+
+
+@pytest.mark.parametrize("ratio", [1, 1.15, 1.2])
+def test_chroma_ellipse_with_dark_panels(ratio):
+    y, x = np.mgrid[:140, :140]
+    x, y = x - 63.27, y - 64.44
+    c, s = np.cos(0.42), np.sin(0.42)
+    v, u = c * x + s * y, -s * x + c * y
+    radius = np.hypot(v / ratio, u)
+    shade = np.where((radius < 17) & (np.sin(np.arctan2(v, u) * 4) > 0.4), 16, 232)
+    mask = np.clip(19.5 - radius, 0, 1)[:, :, None]
+    grass = np.array([50, 151, 61], dtype=np.uint8)
+    rgb = (mask * shade[:, :, None] + (1 - mask) * grass).astype(np.uint8)
+    box = (44, 44, 86, 84)
+    measured = measure_ball(rgb, box, 0.9)
+    assert measured.measurement == "ellipse"
+    assert measured.center == pytest.approx((63.27, 64.44), abs=0.1)
+    assert measured.diameter_px == pytest.approx(38 * np.sqrt(ratio), abs=0.1)
+    partial = np.where((x > 0)[:, :, None], rgb, grass)
+    for bad in (partial, cv2.GaussianBlur(rgb, (31, 31), 6)):
+        assert measure_ball(bad, box, 0.9).diameter_px is None

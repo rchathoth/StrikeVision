@@ -4,6 +4,8 @@ from typing import Annotated
 
 import typer
 
+from .calibration.distance import BALL_DIAMETER_M
+from .calibration.pose import GOAL_HEIGHT_M, GOAL_WIDTH_M
 from .schemas import Method
 
 app = typer.Typer(no_args_is_help=True, help="StrikeVision offline soccer video tools.")
@@ -74,6 +76,85 @@ def goal_video(
         if method not in Method:
             raise ValueError("Expected lsd, hough or both")
         emit(inspect_video_goal(video, method, samples, debug))
+
+
+@app.command()
+def calibrate(
+    video: Path,
+    method: GoalMethod = "lsd",
+    samples: Annotated[int, typer.Option(min=3)] = 10,
+    goal_width_m: float = GOAL_WIDTH_M,
+    goal_height_m: float = GOAL_HEIGHT_M,
+    debug: Path | None = None,
+):
+    """Estimate a stationary camera pose from the goal opening and video metadata."""
+    import av
+
+    from .workflows.calibration import calibrate_video
+
+    with errors("Calibration", av.FFmpegError, RuntimeError):
+        emit(
+            calibrate_video(
+                video,
+                method=Method(method),
+                count=samples,
+                goal_width_m=goal_width_m,
+                goal_height_m=goal_height_m,
+                debug=debug,
+            )
+        )
+
+
+@app.command()
+def distance(
+    video: Path,
+    model: Path = DEFAULT_MODEL,
+    size: Annotated[
+        int, typer.Option(help="Square input size matching the ONNX model.")
+    ] = 640,
+    confidence: float = DEFAULT_CONFIDENCE,
+    method: GoalMethod = "lsd",
+    samples: Annotated[int, typer.Option(min=3)] = 10,
+    goal_width_m: float = GOAL_WIDTH_M,
+    goal_height_m: float = GOAL_HEIGHT_M,
+    ball_diameter_m: float = BALL_DIAMETER_M,
+    tile_size: Annotated[
+        int | None,
+        typer.Option(
+            min=128, help="Retry missed balls in overlapping crops of this many pixels."
+        ),
+    ] = None,
+    joint: Annotated[
+        bool,
+        typer.Option(
+            "--joint",
+            help="Fit the camera and all distinct resting ball placements together.",
+        ),
+    ] = False,
+    debug: Path | None = None,
+):
+    """Measure the first stationary ball's ground distance to the goal midpoint."""
+    import av
+
+    from .workflows.distance import shooting_distance
+
+    with errors("Shooting distance", av.FFmpegError, RuntimeError):
+        emit(
+            shooting_distance(
+                video,
+                model,
+                size=size,
+                confidence=confidence,
+                method=Method(method),
+                count=samples,
+                goal_width_m=goal_width_m,
+                goal_height_m=goal_height_m,
+                ball_diameter_m=ball_diameter_m,
+                joint=joint,
+                tile_size=tile_size,
+                debug=debug,
+            )
+        )
 
 
 @app.command()

@@ -1,6 +1,6 @@
 # StrikeVision
 
-Offline soccer shooting analytics in Python. Inspect a recording, locate a goal opening or detect balls in photos and video.
+Offline soccer shooting analytics in Python. Inspect a recording, estimate a stationary camera pose, locate a goal opening or detect and track a ball.
 
 With Python 3.12+ and uv, run from this directory
 
@@ -14,11 +14,23 @@ After setup, you can also use `.venv/bin/strikevision` directly. Omit `--debug` 
 
 ## Reading the report
 
-- Dimensions refer to decoded pixels before display rotation. The Python iterator `strikevision.ingestion.video.read_frames(path)` yields RGB arrays and exact timestamp fractions in seconds. Call it again for another pass. Right-angle rotation is supported. Mirrored display transforms are untested.
+- Top-level dimensions refer to decoded pixels before display rotation. The Python iterator `strikevision.ingestion.video.read_frames(path)` yields RGB arrays and exact timestamp fractions in seconds. Call it again for another pass. Right-angle rotation is supported. Mirrored display transforms are untested.
 - Effective FPS uses the elapsed time between the first and last decoded frames. The 30 and 60 FPS checks are strict averages. A possible gap means an interval exceeded 1.5 nominal frames. Variable-rate recordings may trigger this warning.
 - Normal playback speed is assumed. Add `--slow-motion` for retimed exports. Capture FPS checks then return null because playback timestamps cannot establish physical timing.
-- Camera tags are optional. Corrupt frames are flagged when reported by the decoder. Fatal decode errors exit with code 1. Successful inspection can still report unsuitable footage.
+- Inspection keeps raw tags in `camera`. For iPhone recordings, `physical_focal_length_mm` comes from the lens model and `focal_length_35mm_equivalent_mm` comes from the QuickTime equivalent focal length tag. Each field is null if its value is missing or invalid.
+- Report version 1.2 adds `intrinsics`. When `status` is `estimated`, its width, height and 3 × 3 camera matrix use upright pixels, matching goal and ball detections. When `status` is `unavailable`, the matrix is null and `reason` explains why.
+- Corrupt frames are flagged when reported by the decoder. Fatal decode errors exit with code 1. Successful inspection can still report unsuitable footage.
 - Tests use synthetic recordings. Field validation and shot metrics remain ahead. See the [product spec](docs/product.md) and [codebase architecture](docs/architecture.md).
+
+## Initial camera intrinsics
+
+For square pixels, `inspect` estimates focal length in pixels as the 35mm-equivalent focal length times the frame diagonal in pixels divided by the diagonal of a 36 × 24 mm frame. For example, 14 mm equivalent at 1920 × 1080 gives the following rounded `intrinsics.matrix`.
+
+```json
+[[712.81, 0, 960], [0, 712.81, 540], [0, 0, 1]]
+```
+
+Use this matrix as a starting point for pose estimation. It assumes a centered principal point, zero skew and matching diagonal fields of view. Cropping, stabilization and lens distortion can affect the projection. Physical focal length alone cannot determine pixel scale without the active sensor dimensions.
 
 ## Find a goal in a photograph
 
@@ -53,6 +65,52 @@ Record one angle per file, with the full goal in view. The command samples up to
 
 Debug output includes `goal.json`, one `frame-<index>.png` per sample with any proposal in orange, and `consensus.png` with the median in green when available. Repeated detections can agree on a wrong object. Review the overlay before using it for calibration.
 
+## Estimate a stationary camera pose
+
+```sh
+.venv/bin/strikevision calibrate session.mov --debug debug/calibration
+```
+
+Use a fixed view from the field with the entire opening visible. This combines the initial camera matrix with the median corners from `goal-video`. The default opening measures 7.32 × 2.44 m. Set `--goal-width-m` and `--goal-height-m` for other sizes. The same `--samples` and `--method` options apply as for goal detection.
+
+- `solution.status = estimated` gives the camera center in `solution.pose.position_m` and its viewing direction in `forward`. The origin is the midpoint of the goal line. Facing the goal, positive X points right, positive Y points up and positive Z points behind the goal. A position of `[3, 1.4, -9]` means 3 m right of center, 1.4 m above the ground and 9 m in front of the goal plane.
+- `ambiguous` returns two competing poses in `solution.alternatives` and leaves `solution.pose` null. This can happen when looking almost straight at the goal.
+- `unavailable` leaves the pose null. Check `solution.reason`, `goal_status` and `intrinsics` for missing inputs or rejected geometry.
+
+The debug directory includes `calibration.json` and the goal detection artifacts. Check the opening in `consensus.png` when present. A low `reprojection_rmse_px` means the pose fits the four observed corners. Incorrect goal dimensions, focal length, lens distortion or a false detection can still bias the result. Field accuracy remains unverified.
+
+## Measure shooting distance
+
+```sh
+.venv/bin/strikevision distance session.mov --debug debug/distance
+```
+
+Use a stationary recording with one ball resting on level ground and the full goal visible. Use the local YOLO model described below. Pass `--model debug/yolo11n-960.onnx --size 960` to use the larger export. Calibration options match `calibrate`. The default size 5 ball diameter is 0.22 m. Override it with `--ball-diameter-m`.
+
+By default this command reports **the first stable ball placement**. It does not confirm that a kick followed or segment multiple shots. Check the frame range and upright median center under `stationary_ball`. The debug folder includes `distance.json`, `calibration.json` and goal diagnostics.
+
+- `shot.origin_m` is the ground point directly under the ball, in goal-relative XYZ metres.
+- `shot.distance_m` is the ground distance to the goal-line midpoint, including lateral offset.
+- `shot.pixel_sensitivity_m` estimates the largest local change in ground position per pixel of ball-center error at a fixed pose. Camera calibration errors can be much larger.
+- If the geometry is ambiguous, no stable ball is observed or the ray misses the playable side of the pitch, check `shot.reason` and the calibration report. A null distance must be excluded from statistics.
+
+The [penalty photo benchmark](benchmarks/distance.md) separates geometry checks from detector coverage. Physical accuracy still needs validation across measured shooting positions.
+
+### Calibrate jointly from stationary placements
+
+```sh
+.venv/bin/strikevision distance session.mov --joint --model debug/yolo11n-960.onnx --size 960 --debug debug/joint
+```
+
+Use one fixed view and the same ball across the file. Leave the ball still for at least a second at each distinct position. Vary depth and lateral position. A single placement works when the video has a usable focal tag, a consistent goal opening and a repeatable ball silhouette. If the ball is tiny, try `--tile-size 720` to retry missed frames in overlapping native crops. This adds inference time. Lowering `--confidence` also increases the risk of false detections.
+
+- `calibration` and `calibration.json` retain the goal-only estimate. The optional `joint` result lives in `distance.json`. Its pose, focal matrix and first radial distortion coefficient describe one camera for the whole recording.
+- `joint.observations` lists distinct stable windows. Each accepted diameter comes from a majority of consistent ellipse or circle fits. The solver estimates each ball's ground position alongside camera pose. `joint.shots` follows observation order on a successful fit. These are placements, with no kick detection.
+- `shot` gives the first result. If no reliable diameter exists, it falls back to the original goal-only ray when possible and `joint.reason` explains why. A contradictory fit or excessive uncertainty withholds the affected result. Check status before using distances.
+- `distance_std_m` estimates local uncertainty including pose and lens parameters. `joint.confidence` is a provisional 0–1 score based on the largest distance uncertainty and fit residuals. It has no calibrated probability interpretation. The estimate assumes correct equipment dimensions, a flat pitch and a fixed view. The model cannot correct moving stabilization crops, zoom or lens changes.
+
+Across [seven synthetic runs](benchmarks/distance.md#projected-sphere-benchmark) with the same camera and four placements, the joint fit averaged 3.5 cm short with 3.8 cm mean absolute error. These runs used crop retries and a reduced detection threshold. They do not establish field accuracy. [Measured recording protocol](benchmarks/distance.md#measured-iphone-recordings) describes how to score independent footage.
+
 ## Reproduce the development benchmark
 
 ```sh
@@ -80,7 +138,7 @@ echo '7d8fd1717d9d5bbab6986cd134afb620649c7a394303d55b1e09fc00804cc5c1  debug/yo
 
 Both commands accept `--model` for a compatible raw COCO export and `--confidence` for the score threshold (default 0.25). The sports ball class includes other sports. Small or blurred balls may be missed. No tracking or shot selection runs here.
 
-Video emits one JSON object per decoded frame with source time in seconds, flags, upright dimensions and zero or more candidates. Corrupt frames skip inference. Each candidate has an orange bounding box, a red center and, when supported, a green fitted circle in the optional debug PNG. A null `diameter_px` means the center comes from the box. Check `measurement` for the reason. Video debug saves a full-resolution PNG for every frame with candidates, so use short clips for review.
+Video emits one JSON object per decoded frame with source time in seconds, flags, upright dimensions and zero or more candidates. Corrupt frames skip inference. Each candidate has an orange bounding box, a red center and, when supported, a green circle showing the measured diameter in the optional debug PNG. For an ellipse, this is the diameter of a circle with the same area. A null `diameter_px` means the center comes from the box. Check `measurement` for the reason. Video debug saves a full-resolution PNG for every frame with candidates, so use short clips for review.
 
 ## Free-kick resolution benchmark
 
@@ -122,7 +180,7 @@ Two optional refinements run by default after forward association. Neither feeds
 - `bidirectional` indicates a time-weighted blend of forward and backward Kalman estimates. The reverse pass uses three to six subsequent detector observations. It leaves unbracketed or inconsistent forecasts as `predicted`. Use `--no-bidirectional` for forward-only processing.
 - Both refinements preserve the original forecast in `forward_center`. Neither supplies a diameter or detector score.
 
-For moving balls without a circle fit, `transverse_width_px` estimates width perpendicular to image velocity from paired edges. Keep it separate from `observation.diameter_px` until validation against known diameters. Avoid using it for physical depth or speed.
+For moving balls without a silhouette fit, `transverse_width_px` estimates width perpendicular to image velocity from paired edges. Keep it separate from `observation.diameter_px` until validation against known diameters. Avoid using it for physical depth or speed.
 
 ### Development results on the same training shot
 

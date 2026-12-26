@@ -11,10 +11,10 @@ from ..tracking.backward import smooth_gaps
 from ..tracking.ball import CONFIRM_COUNT, BallTracker
 
 
-def detect_crop(detector, rgb, box):
+def detect_crop(detector, rgb, box, *, threshold=0.1):
     left, top, right, bottom = box
     results = []
-    for ball in detector.detect(rgb[top:bottom, left:right], threshold=0.1):
+    for ball in detector.detect(rgb[top:bottom, left:right], threshold=threshold):
         if ball.measurement == "clipped":
             continue
         x, y = ball.center

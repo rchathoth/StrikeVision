@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 import av
@@ -153,3 +154,60 @@ def test_skip_unnecessary_video_passes(tmp_path):
     stable = _base()
     stable.goal_status = "candidate"
     assert local.local_calibrations(path, stable, [_event(1, 0)]) == {}
+
+
+def test_sparse_session_consensus_cannot_cover_a_shift_within_one_shot(monkeypatch):
+    events = [_event(i, i * 20) for i in range(3)]
+    rgb = np.empty((1080, 1920, 3), np.uint8)
+    corners, _ = project((6, 2, -23))
+    shifted, _ = project((-6, 2, -23))
+    base = _base()
+    base.goal_status = "candidate"
+    base.opening = Opening.from_polygon(corners)
+
+    def detections(*args, **kwargs):
+        for event in events:
+            for i, frame in enumerate(local._indices(event)):
+                change = event.shot_id == 1 and i >= 4 or event.shot_id == 2
+                report = GoalReport(
+                    width=1920,
+                    height=1080,
+                    status="candidate",
+                    candidate_count=1,
+                    opening=Opening.from_polygon(shifted if change else corners),
+                )
+                yield SimpleNamespace(index=frame), rgb, report
+
+    monkeypatch.setattr(local, "detect_frames", detections)
+    views = local.local_calibrations(Path("unused.mov"), base, events)
+    assert 0 not in views
+    assert views[1].goal_status == "unstable"
+    assert views[1].solution.pose is None
+    assert views[2].solution.pose.position_m == pytest.approx((-6, 2, -23), abs=0.01)
+
+
+def test_local_recovery_without_embedded_focal(monkeypatch):
+    base = _base(UnavailableIntrinsics(reason="missing_35mm_equivalent"))
+    base.image_width, base.image_height = 1920, 1080
+    corners, _ = project((5, 2, -10))
+    rgb = np.empty((1080, 1920, 3), np.uint8)
+    event = _event(1, 0)
+
+    def detections(*args, **kwargs):
+        for index in local._indices(event):
+            yield (
+                SimpleNamespace(index=index),
+                rgb,
+                GoalReport(
+                    width=1920,
+                    height=1080,
+                    status="candidate",
+                    candidate_count=1,
+                    opening=Opening.from_polygon(corners),
+                ),
+            )
+
+    monkeypatch.setattr(local, "detect_frames", detections)
+    view = local.local_calibrations(Path("unused.mov"), base, [event])[1]
+    assert view.intrinsics.method == "goal_geometry"
+    assert view.solution.pose.position_m == pytest.approx((5, 2, -10), abs=0.01)

@@ -116,3 +116,21 @@ def test_distance_from_recovered_pose(x, z):
     shot = estimate_distance(center, K, solution)
     assert shot.origin_m == pytest.approx((x, 0, z), abs=1e-5)
     assert shot.distance_m == pytest.approx(np.hypot(x, z), abs=1e-5)
+
+
+def test_refinement_can_expose_a_second_pose():
+    # A noisy far-field projection. Initial errors differ by 1.33 px, but
+    # after refinement the cameras differ by almost 10 m with a sub-pixel tie.
+    opening = Opening.from_polygon(
+        [
+            (858.611, 507.600),
+            (1056.828, 506.759),
+            (1055.922, 571.832),
+            (860.859, 577.117),
+        ]
+    )
+    result = estimate_pose(opening, K)
+    assert result.status == "ambiguous" and result.pose is None
+    first, second = result.alternatives
+    assert np.linalg.norm(np.subtract(first.position_m, second.position_m)) > 9
+    assert second.reprojection_rmse_px - first.reprojection_rmse_px < 1

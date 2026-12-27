@@ -66,9 +66,20 @@ def estimate_distance(
     jacobian = scale * (rays[:, :2] - np.outer(ray, rays[1, :2] / ray[1]))
     if not (math.isfinite(math.hypot(x, z)) and np.isfinite(jacobian).all()):
         return DistanceEstimate(status="unavailable", reason="invalid_geometry")
+    sensitivity = float(np.linalg.norm(jacobian[[0, 2]], ord=2))
+    # Use the same uncertainty gate as the joint fit, here for a one-pixel
+    # perturbation at fixed pose. This is not a full camera covariance.
+    if sensitivity > max(1, 0.15 * math.hypot(x, z)) or -z <= 2 * np.linalg.norm(
+        jacobian[2]
+    ):
+        return DistanceEstimate(
+            status="unavailable",
+            reason="high_uncertainty",
+            pixel_sensitivity_m=sensitivity,
+        )
     return DistanceEstimate(
         status="estimated",
         origin_m=(x, 0, z),
         distance_m=math.hypot(x, z),
-        pixel_sensitivity_m=float(np.linalg.norm(jacobian[[0, 2]], ord=2)),
+        pixel_sensitivity_m=sensitivity,
     )

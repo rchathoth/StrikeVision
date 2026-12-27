@@ -166,3 +166,10 @@ def test_distance_cli(monkeypatch, tmp_path):
     assert (
         distance.shooting_distance(Path("x"), Path("y")).shot.reason == "ambiguous_pose"
     )
+
+
+def test_ground_intersection_cannot_straddle_goal_plane():
+    shot = estimate_distance((960, 612), K, LEVEL)
+    assert shot.status == "unavailable" and shot.reason == "high_uncertainty"
+    assert shot.pixel_sensitivity_m > 0.25
+    assert shot.origin_m is None and shot.distance_m is None

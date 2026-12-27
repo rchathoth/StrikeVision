@@ -238,3 +238,73 @@ def test_fixed_focal_keeps_metadata_and_fits_positions():
     fixed = joint_calibration(report, balls, fix_focal=True)
     assert fixed.intrinsics.matrix == report.intrinsics.matrix
     assert fixed.shots[0].distance_std_m > 0
+
+
+@pytest.mark.parametrize("bad", [0, 1, 2, 3])
+def test_single_inconsistent_placement_keeps_original_indices(bad):
+    report, balls = setup_scene()
+    balls[bad].diameter_px *= 1.65
+    result = joint_calibration(report, balls)
+    assert result.status == "estimated" and result.rejected_observations == [bad]
+    assert result.observations == balls
+    for i, (shot, expected) in enumerate(
+        zip(result.shots, [11, 13, 15, 17], strict=True)
+    ):
+        if i == bad:
+            assert shot.reason == "joint_fit_failed" and shot.distance_m is None
+            assert result.diameter_residuals_px[i] is None
+        else:
+            assert shot.distance_m == pytest.approx(expected, abs=0.001)
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_projected_joint_covariance_and_shared_diameter_bias(fixed):
+    report, balls = setup_scene()
+    result = joint_calibration(report, balls, fix_focal=fixed)
+    for shot in result.shots:
+        block = np.asarray(shot.calibration_covariance)
+        bias = np.asarray(shot.diameter_sensitivity)
+        assert block.shape == (10, 10) and bias.shape == (10,)
+        np.testing.assert_allclose(block, block.T, atol=1e-10)
+        assert np.linalg.eigvalsh(block - np.outer(bias, bias)).min() > -1e-10
+        assert block[6, 6] == pytest.approx(result.focal_scale_std**2)
+        axis = np.array(shot.origin_m)[[0, 2]] / shot.distance_m
+        assert axis @ block[-2:, -2:] @ axis == pytest.approx(shot.distance_std_m**2)
+        assert "calibration_covariance" not in shot.model_dump()
+        assert "diameter_sensitivity" not in shot.model_dump()
+
+
+@pytest.mark.parametrize(
+    "position,recoverable", [((12, 2, -23), True), ((0, 1.22, -24), False)]
+)
+def test_missing_metadata_needs_focal_information(position, recoverable):
+    from strikevision.schemas import PoseEstimate, UnavailableIntrinsics
+
+    report, balls = setup_scene(position=position)
+    report.image_width, report.image_height = 1920, 1080
+    report.solution = PoseEstimate(status="unavailable", reason="missing_intrinsics")
+    report.intrinsics = UnavailableIntrinsics(reason="missing_35mm_equivalent")
+    result = joint_calibration(report, balls)
+    if recoverable:
+        assert result.intrinsics.matrix[0][0] == pytest.approx(1000, abs=0.1)
+        assert [s.distance_m for s in result.shots] == pytest.approx(
+            [11, 13, 15, 17], abs=0.001
+        )
+    else:
+        assert result.status == "unavailable" and result.reason == "ill_conditioned"
+        assert not result.shots
+
+
+def test_reject_incorrect_focal_prior_despite_low_goal_residual():
+    report, balls = setup_scene(position=(12, 2, -23), scale=1.5)
+    assert report.solution.pose.reprojection_rmse_px < 1.5
+    result = joint_calibration(report, balls)
+    assert result.status == "estimated"
+    assert result.intrinsics.matrix[0][0] == pytest.approx(1000, abs=0.1)
+    assert [s.distance_m for s in result.shots] == pytest.approx(
+        [11, 13, 15, 17], abs=0.001
+    )
+    # A weaker perspective reveals the discrepancy but cannot resolve it.
+    report, balls = setup_scene(position=(6, 2, -23), scale=2)
+    result = joint_calibration(report, balls)
+    assert result.reason == "ill_conditioned" and not result.shots

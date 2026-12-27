@@ -135,28 +135,44 @@ def estimate_pose(
             valid.append((pose, rvec, tvec))
     if not valid:
         return PoseEstimate(status="unavailable", reason="no_physical_solution")
-    valid.sort(key=lambda item: item[0].reprojection_rmse_px)
-    best, rvec, tvec = valid[0]
+
+    def ambiguous(candidates):
+        if len(candidates) < 2:
+            return False
+        first, second = candidates
+        return (
+            second.reprojection_rmse_px <= _MAX_RMSE_PX
+            and second.reprojection_rmse_px - first.reprojection_rmse_px <= _TIE_PX
+            and math.dist(first.position_m, second.position_m) > _DISTINCT_POSITION_M
+        )
 
     # Compare before local refinement, which can converge both seeds to one pose.
-    if len(valid) > 1:
-        other = valid[1][0]
-        if (
-            other.reprojection_rmse_px <= _MAX_RMSE_PX
-            and other.reprojection_rmse_px - best.reprojection_rmse_px <= _TIE_PX
-            and math.dist(best.position_m, other.position_m) > _DISTINCT_POSITION_M
-        ):
-            return PoseEstimate(
-                status="ambiguous", reason="competing_poses", alternatives=[best, other]
-            )
+    initial = sorted(
+        (item[0] for item in valid), key=lambda pose: pose.reprojection_rmse_px
+    )
+    if ambiguous(initial):
+        return PoseEstimate(
+            status="ambiguous", reason="competing_poses", alternatives=initial
+        )
 
-    try:
-        rvec, tvec = cv2.solvePnPRefineLM(objects, pixels, k, None, rvec, tvec)
-        refined = _candidate(objects, pixels, k, rvec, tvec)
-        if refined and refined.reprojection_rmse_px < best.reprojection_rmse_px:
-            best = refined
-    except cv2.error:
-        pass  # Keep the physically valid IPPE solution if refinement failed.
+    # A slightly worse IPPE initialization can also converge to a second,
+    # physically distinct local minimum with comparable pixel residuals.
+    refined = []
+    for pose, rvec, tvec in valid:
+        try:
+            rvec, tvec = cv2.solvePnPRefineLM(objects, pixels, k, None, rvec, tvec)
+            improved = _candidate(objects, pixels, k, rvec, tvec)
+            if improved and improved.reprojection_rmse_px < pose.reprojection_rmse_px:
+                pose = improved
+        except cv2.error:
+            pass  # Keep the physically valid IPPE solution if refinement failed.
+        refined.append(pose)
+    refined.sort(key=lambda pose: pose.reprojection_rmse_px)
+    if ambiguous(refined):
+        return PoseEstimate(
+            status="ambiguous", reason="competing_poses", alternatives=refined
+        )
+    best = refined[0]
     if best.reprojection_rmse_px > _MAX_RMSE_PX:
         return PoseEstimate(status="unavailable", reason="high_reprojection_error")
     return PoseEstimate(status="estimated", pose=best)

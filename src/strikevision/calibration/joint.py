@@ -15,6 +15,7 @@ from ..schemas import (
     StationaryBall,
 )
 from .distance import BALL_DIAMETER_M
+from .intrinsics import _goal_seed
 from .pose import goal_points
 
 # Provisional noise floors. Repeated frames share segmentation and lens errors.
@@ -43,7 +44,33 @@ def _project(camera, focal, principal, k1, radius):
     return pixels, diameter * np.sqrt(np.maximum(0, area_scale))
 
 
+def _unknown_camera(report):
+    """Initialize a free focal fit without relying on lens metadata or OpenCV."""
+    width, height = report.image_size
+    aspect = report.pixel_aspect_ratio
+    _, _, rotation, translation, fy = _goal_seed(
+        report.opening, width, height, report.goal_width_m, report.goal_height_m, aspect
+    )
+    center = -rotation.inv().apply(translation) * _FLIP
+    matrix = rotation.as_matrix()
+    seed = CameraPose(
+        position_m=center,
+        rotation_cv=matrix,
+        translation_cv_m=translation,
+        forward=matrix[2] * _FLIP,
+        reprojection_rmse_px=0,
+    )
+    k = EstimatedIntrinsics(
+        width=width,
+        height=height,
+        method="goal_geometry",
+        matrix=((fy / aspect, 0, width / 2), (0, fy, height / 2), (0, 0, 1)),
+    )
+    return report.model_copy(update={"intrinsics": k}), [seed]
+
+
 def _fit(seed, report, balls, radius, fix_focal):
+    free = report.intrinsics.method == "goal_geometry"
     k = np.array(report.intrinsics.matrix)
     focal, principal = k.diagonal()[:2], k[:2, 2]
     corners = goal_points(report.goal_width_m, report.goal_height_m)
@@ -72,6 +99,9 @@ def _fit(seed, report, balls, radius, fix_focal):
     lower[1], upper[2], upper[9::2] = 0, 0, 0
     lower[6:8], upper[6:8] = [0.8, -0.15], [1.25, 0.15]
 
+    if free:
+        lower[6], upper[6] = 0, np.inf
+
     # Remove the focal parameter and its prior together. Keep the projection
     # layout identical for the two models.
     if fix_focal:
@@ -94,7 +124,7 @@ def _fit(seed, report, balls, radius, fix_focal):
             (delta[:4] / corner_std).ravel(),
             (delta[4:] / center_std[:, None]).ravel(),
             ds[measured] / size_std[measured],
-            [] if fix_focal else [(p[6] - 1) / _SCALE_STD],
+            [] if fix_focal or free else [(p[6] - 1) / _SCALE_STD],
             p[7] / _K1_STD,
         ]
 
@@ -137,6 +167,40 @@ def _fit(seed, report, balls, radius, fix_focal):
     return fit, pose, refined, [float(v) if ok else None for v, ok in zip(ds, measured)]
 
 
+def _uncertainty(fit, balls):
+    # Local covariance for the complete fit, including any lens priors.
+    # Never let small residuals shrink the assumed noise floors.
+    u, values, vt = np.linalg.svd(fit.jac, full_matrices=False)
+    if values[-1] <= values[0] * 1e-10:
+        return None
+    reduced = 2 * fit.cost / (len(fit.fun) - len(fit.x))
+    covariance = (vt.T / values**2) @ vt * max(1, reduced)
+    # The same ball is reused. A common diameter-scale error cannot average
+    # away across placements. Propagate the shared 2.5% scale perturbation
+    # through the entire fit in addition to independent boundary noise.
+    sizes = np.array([b.diameter_px for b in balls if b.diameter_px])
+    perturbation = np.zeros_like(fit.fun)
+    begin = 8 + 2 * len(balls)
+    perturbation[begin : begin + len(sizes)] = (
+        0.025 * sizes / np.maximum(0.6, 0.025 * sizes)
+    )
+    response = (vt.T / values) @ (u.T @ perturbation)
+    covariance += np.outer(response, response)
+    std = np.sqrt(np.diag(covariance))
+    return covariance, std, response, reduced
+
+
+def _conflicts_with_metadata(free, balls):
+    # The likelihood can be asymmetric in focal length. Even if the cost
+    # difference is marginal, a tag outside the combined two-sigma interval
+    # should not supply the scale of an otherwise weakly constrained fit.
+    uncertainty = _uncertainty(free, balls)
+    if uncertainty is None:
+        return False
+    _, std, _, _ = uncertainty
+    return abs(free.x[6] - 1) > 2 * math.hypot(std[6], _SCALE_STD)
+
+
 def joint_calibration(
     report: CalibrationReport,
     balls: list[StationaryBall],
@@ -149,13 +213,43 @@ def joint_calibration(
     The goal-only report stays intact. Only independent boundary measurements
     constrain size. Center-only placements can benefit from other placements.
     """
+    return _solve(
+        report,
+        balls,
+        ball_diameter_m=ball_diameter_m,
+        fix_focal=fix_focal,
+        allow_rejection=True,
+    )
+
+
+def _solve(report, balls, *, ball_diameter_m, fix_focal, allow_rejection):
     if not math.isfinite(ball_diameter_m) or ball_diameter_m <= 0:
         raise ValueError("Expected a positive finite ball diameter")
     result = JointCalibration(status="unavailable", observations=balls)
     solution = report.solution
     seeds = [solution.pose] if solution.pose else solution.alternatives
     k = report.intrinsics
-    if not seeds or report.opening is None or k.matrix is None:
+    if (
+        report.opening is None
+        or report.image_size is None
+        or report.goal_status != "candidate"
+    ):
+        result.reason = "missing_calibration"
+        return result
+    if not seeds or k.matrix is None:
+        if fix_focal or (
+            k.matrix is None
+            and k.reason not in ("missing_35mm_equivalent", "invalid_focal_length")
+        ):
+            result.reason = "missing_calibration"
+            return result
+        try:
+            report, seeds = _unknown_camera(report)
+            k = report.intrinsics
+        except (ValueError, np.linalg.LinAlgError, FloatingPointError):
+            result.reason = "inconsistent_geometry"
+            return result
+    if fix_focal and k.method == "goal_geometry":
         result.reason = "missing_calibration"
         return result
     if not balls:
@@ -170,18 +264,64 @@ def joint_calibration(
         if not (r <= u < k.width - r and r <= v < k.height - r):
             result.reason = "invalid_observation"
             return result
-    candidates = []
-    for seed in seeds:
-        try:
-            candidate = _fit(seed, report, balls, ball_diameter_m / 2, fix_focal)
-        except (np.linalg.LinAlgError, ValueError, FloatingPointError):
-            continue
-        if candidate is not None:
-            candidates.append(candidate)
+
+    def alternatives(model):
+        rows = []
+        for seed in seeds:
+            try:
+                candidate = _fit(seed, model, balls, ball_diameter_m / 2, fix_focal)
+            except (np.linalg.LinAlgError, ValueError, FloatingPointError):
+                continue
+            if candidate is not None:
+                rows.append(candidate)
+        return sorted(rows, key=lambda row: row[0].cost)
+
+    candidates = alternatives(report)
+    if (
+        not fix_focal
+        and k.method == "35mm_equivalent_diagonal"
+        and (not candidates or candidates[0][0].cost > 2)
+    ):
+        # A lens tag can predate an export crop. Check the same seeds without
+        # its scale prior. Require a decisive improvement and a constrained
+        # free focal (checked against the final covariance below).
+        independent = k.model_copy(update={"method": "goal_geometry"})
+        free = alternatives(report.model_copy(update={"intrinsics": independent}))
+        if free and (
+            not candidates
+            or candidates[0][0].cost - free[0][0].cost > 2
+            or _conflicts_with_metadata(free[0][0], balls)
+        ):
+            candidates, k = free, independent
     if not candidates:
+        # With at least three independent size constraints left, retry dropping
+        # one placement. Only a unique deletion can identify the faulty input.
+        if allow_rejection and sum(b.diameter_px is not None for b in balls) >= 4:
+            accepted = []
+            for i in range(len(balls)):
+                subset = balls[:i] + balls[i + 1 :]
+                trial = _solve(
+                    report,
+                    subset,
+                    ball_diameter_m=ball_diameter_m,
+                    fix_focal=fix_focal,
+                    allow_rejection=False,
+                )
+                if trial.status == "estimated":
+                    accepted.append((i, trial))
+                    if len(accepted) > 1:
+                        break
+            if len(accepted) == 1:
+                i, trial = accepted[0]
+                trial.observations = balls
+                trial.rejected_observations = [i]
+                trial.shots.insert(
+                    i, DistanceEstimate(status="unavailable", reason="joint_fit_failed")
+                )
+                trial.diameter_residuals_px.insert(i, None)
+                return trial
         result.reason = "inconsistent_geometry"
         return result
-    candidates.sort(key=lambda row: row[0].cost)
     fit, pose, refined, residuals = candidates[0]
     start = 7 if fix_focal else 8
     for other, alternative, _, _ in candidates[1:]:
@@ -192,20 +332,19 @@ def joint_calibration(
             result.status, result.reason = "ambiguous", "competing_poses"
             return result
 
-    # Local covariance for the complete fit, including both lens priors.
-    # Never let small residuals shrink the assumed noise floors.
-    _, values, vt = np.linalg.svd(fit.jac, full_matrices=False)
-    if values[-1] < values[0] * 1e-10:
+    uncertainty = _uncertainty(fit, balls)
+    if uncertainty is None:
         result.reason = "ill_conditioned"
         return result
-    reduced = 2 * fit.cost / (len(fit.fun) - len(fit.x))
-    covariance = (vt.T / values**2) @ vt * max(1, reduced)
-    std = np.sqrt(np.diag(covariance))
+    covariance, std, response, reduced = uncertainty
+    if not fix_focal and k.method == "goal_geometry" and std[6] > 0.15 * fit.x[6]:
+        result.reason = "ill_conditioned"
+        return result
     result.status = "estimated"
     result.pose, result.intrinsics = pose, refined
     result.radial_k1 = fit.x[start - 1]
     result.radial_k1_std = std[start - 1]
-    result.focal_scale_std = 0.0 if fix_focal else std[6]
+    result.focal_scale_std = 0.0 if fix_focal else std[6] / fit.x[6]
     result.camera_position_std_m = tuple(std[:3])
     result.diameter_residuals_px = residuals
     deviations = []
@@ -220,8 +359,21 @@ def joint_calibration(
                 status="unavailable", reason="high_uncertainty", distance_std_m=sigma
             )
         else:
+            indices = [*range(start), i, i + 1]
+            block = covariance[np.ix_(indices, indices)]
+            shared = response[indices]
+            if fix_focal:
+                shared = np.insert(shared, 6, 0)
+                block = np.insert(np.insert(block, 6, 0, axis=0), 6, 0, axis=1)
+            else:
+                # Relative focal perturbation is with respect to the fitted K.
+                shared[6] /= fit.x[6]
+                block[:, 6] /= fit.x[6]
+                block[6, :] /= fit.x[6]
             shot = DistanceEstimate(
                 status="estimated",
+                calibration_covariance=block.tolist(),
+                diameter_sensitivity=shared.tolist(),
                 origin_m=(xz[0], 0, xz[1]),
                 distance_m=distance,
                 distance_std_m=sigma,

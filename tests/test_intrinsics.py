@@ -69,3 +69,70 @@ def test_invalid_geometry():
         sample_aspect_ratio=Fraction(-1, 2),
     )
     assert estimate.reason == "invalid_pixel_aspect_ratio"
+
+
+@pytest.mark.parametrize("aspect", [0.5, 1, 2])
+def test_oblique_metric_rectangle_recovers_focal(aspect):
+    from test_pose import project
+
+    from strikevision.calibration.intrinsics import goal_intrinsics
+    from strikevision.schemas import Opening
+
+    corners, _ = project((8, 2, -14), roll=0.06)
+    corners[:, 0] = 960 + (corners[:, 0] - 960) / aspect
+    recovered = goal_intrinsics(
+        Opening.from_polygon(corners),
+        1920,
+        1080,
+        goal_width_m=7.32,
+        goal_height_m=2.44,
+        pixel_aspect_ratio=aspect,
+    )
+    assert recovered.method == "goal_geometry"
+    np.testing.assert_allclose(
+        recovered.matrix, [[1000 / aspect, 0, 960], [0, 1000, 540], [0, 0, 1]]
+    )
+
+
+@pytest.mark.parametrize("camera", [(0, 1.22, -20), (1, 1.5, -20), (6, 2, -80)])
+def test_weak_perspective_withholds_focal(camera):
+    from test_pose import project
+
+    from strikevision.calibration.intrinsics import goal_intrinsics
+    from strikevision.schemas import Opening
+
+    corners, _ = project(camera)
+    recovered = goal_intrinsics(
+        Opening.from_polygon(corners), 1920, 1080, goal_width_m=7.32, goal_height_m=2.44
+    )
+    assert recovered is None
+
+
+@pytest.mark.parametrize("metadata", [None, 600])
+def test_workflow_replaces_missing_or_inconsistent_focal(metadata):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from test_pose import project
+
+    from strikevision.schemas import Opening
+    from strikevision.workflows.calibration import solve_view
+
+    position = (9, 2, -13)
+    corners, _ = project(position)
+    intrinsics = estimate_intrinsics(
+        1920, 1080, focal_length_35mm_equivalent_mm=metadata
+    )
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        solution, k = solve_view(
+            worker,
+            Opening.from_polygon(corners),
+            intrinsics,
+            1920,
+            1080,
+            goal_width_m=7.32,
+            goal_height_m=2.44,
+            pixel_aspect_ratio=1,
+            corner_jitter_px=None,
+        )
+    assert k.method == "goal_geometry" and k.matrix[0][0] == pytest.approx(1000)
+    assert solution.pose.position_m == pytest.approx(position)

@@ -5,6 +5,7 @@ from collections import deque
 from collections.abc import Iterable, Iterator
 from contextlib import closing
 from pathlib import Path
+from statistics import median
 
 import numpy as np
 
@@ -106,19 +107,45 @@ def stationary_placements(
     frames: Iterable[BallFrame], *, image_size: tuple[int, int] | None = None
 ) -> list[StationaryBall]:
     """Do not count overlapping windows or returns to the same spot as new evidence."""
-    placements = []
-    for ball in _rests(_windows(frames, image_size=image_size)):
-        for i, previous in enumerate(placements):
-            separation = math.dist(ball.center, previous.center)
-            if separation < max(
-                4, 0.5 * (previous.diameter_px or ball.diameter_px or 0)
+    placements, _ = group_placements(_rests(_windows(frames, image_size=image_size)))
+    return placements
+
+
+def _representative(group: list[StationaryBall]) -> StationaryBall:
+    """Retain one measured window, without treating repeats as independent."""
+    fitted = [ball for ball in group if ball.diameter_px is not None]
+    if not fitted:
+        return group[0]
+    size = median(ball.diameter_px for ball in fitted)
+    # Use the stationary-window diameter tolerance. A split vote between two
+    # distinct apparent sizes cannot establish a reliable depth constraint.
+    supported = [
+        ball for ball in fitted if abs(ball.diameter_px - size) <= max(1, 0.05 * size)
+    ]
+    if len(supported) * 2 <= len(fitted):
+        return group[0].model_copy(update={"diameter_px": None})
+    return min(supported, key=lambda ball: abs(ball.diameter_px - size))
+
+
+def group_placements(
+    balls: Iterable[StationaryBall],
+) -> tuple[list[StationaryBall], list[int]]:
+    """Map every input to one independent camera constraint in arrival order."""
+    groups, indices = [], []
+    for ball in balls:
+        for i, group in enumerate(groups):
+            other = group[0]
+            sizes = [v for v in (ball.diameter_px, other.diameter_px) if v]
+            if math.dist(ball.center, other.center) < max(
+                4, 0.5 * min(sizes, default=0)
             ):
-                if previous.diameter_px is None and ball.diameter_px is not None:
-                    placements[i] = ball
+                group.append(ball)
                 break
         else:
-            placements.append(ball)
-    return placements
+            i = len(groups)
+            groups.append([ball])
+        indices.append(i)
+    return [_representative(group) for group in groups], indices
 
 
 def shooting_distance(
@@ -148,8 +175,13 @@ def shooting_distance(
     )
     balls = []
     solution = calibration.solution
-    if solution.pose or (joint and solution.alternatives):
-        image_size = calibration.intrinsics.width, calibration.intrinsics.height
+    image_size = calibration.image_size
+    if solution.pose or (
+        joint
+        and calibration.goal_status == "candidate"
+        and calibration.opening
+        and image_size
+    ):
         with closing(
             video_balls(path, model, confidence, size=size, tile_size=tile_size)
         ) as frames:

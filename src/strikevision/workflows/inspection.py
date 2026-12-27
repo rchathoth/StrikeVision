@@ -1,3 +1,4 @@
+import math
 from collections import Counter
 from pathlib import Path
 
@@ -6,6 +7,7 @@ from ..ingestion.camera import read_camera_metadata
 from ..ingestion.video import frames, open_video
 from ..schemas import VideoReport
 from ..visualization import debug_writer
+from .shots import validate_time_scale
 
 
 def inspect_video(
@@ -15,8 +17,6 @@ def inspect_video(
     capture_time_scale: float | None = None,
     debug: Path | None = None,
 ) -> VideoReport:
-    from .shots import validate_time_scale
-
     scale = validate_time_scale(capture_time_scale, slow_motion=slow_motion)
     with open_video(path, local=True) as (source, stream):
         rate = stream.base_rate or stream.average_rate
@@ -39,6 +39,8 @@ def inspect_video(
         if valid and capture_time_scale is not None:
             status = "supplied_capture_scale"
         capture = None if slow_motion or fps is None else fps / scale
+        if capture is not None and not 0 < capture < math.inf:
+            raise ValueError("Invalid effective capture rate")
         return VideoReport(
             format=source.format.name,
             codec=stream.codec_context.name,

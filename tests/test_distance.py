@@ -173,3 +173,27 @@ def test_ground_intersection_cannot_straddle_goal_plane():
     assert shot.status == "unavailable" and shot.reason == "high_uncertainty"
     assert shot.pixel_sensitivity_m > 0.25
     assert shot.origin_m is None and shot.distance_m is None
+
+
+def test_repeated_placement_pools_center_and_size_without_order_bias():
+    from strikevision.schemas import StationaryBall
+    from strikevision.workflows.distance import group_placements
+
+    balls = [
+        StationaryBall(
+            first_frame=i,
+            last_frame=i + 8,
+            center=(420 + offset, 293 - offset),
+            diameter_px=18 + offset,
+            circle_count=9,
+        )
+        for i, offset in [(0, 0.3), (40, -0.3), (80, 0.1), (120, -0.1)]
+    ]
+    for order in (balls, balls[::-1]):
+        placements, mapping = group_placements(order)
+        assert mapping == [0] * 4
+        (ball,) = placements
+        assert ball.center == pytest.approx((420, 293))
+        assert ball.diameter_px == pytest.approx(18)
+        assert ball.source_windows == [(0, 8), (40, 48), (80, 88), (120, 128)]
+        assert ball.circle_count == 36

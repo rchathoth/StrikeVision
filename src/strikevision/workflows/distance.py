@@ -112,7 +112,7 @@ def stationary_placements(
 
 
 def _representative(group: list[StationaryBall]) -> StationaryBall:
-    """Retain one measured window, without treating repeats as independent."""
+    """Pool consistent repeats into one constraint, keeping its original weight."""
     fitted = [ball for ball in group if ball.diameter_px is not None]
     if not fitted:
         return group[0]
@@ -124,7 +124,20 @@ def _representative(group: list[StationaryBall]) -> StationaryBall:
     ]
     if len(supported) * 2 <= len(fitted):
         return group[0].model_copy(update={"diameter_px": None})
-    return min(supported, key=lambda ball: abs(ball.diameter_px - size))
+    if len(supported) == 1:
+        return supported[0]
+    # Choosing a single window near the median makes even splits depend on
+    # arrival order and gives one noisy center control of every fitted flight.
+    windows = sorted((ball.first_frame, ball.last_frame) for ball in supported)
+    return StationaryBall(
+        first_frame=windows[0][0],
+        last_frame=max(end for _, end in windows),
+        source_windows=windows,
+        center=tuple(median(ball.center[i] for ball in supported) for i in (0, 1)),
+        diameter_px=median(ball.diameter_px for ball in supported),
+        circle_count=sum(ball.circle_count for ball in supported),
+        ellipse_count=sum(ball.ellipse_count for ball in supported),
+    )
 
 
 def group_placements(

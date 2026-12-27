@@ -196,6 +196,8 @@ class StationaryBall(BaseModel):
     diameter_px: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     circle_count: int = Field(default=0, ge=0)
     ellipse_count: int = Field(default=0, ge=0)
+    # For a pooled constraint only. Gaps between these windows are not rests.
+    source_windows: list[tuple[int, int]] = Field(default_factory=list)
 
 
 class JointCalibration(BaseModel):

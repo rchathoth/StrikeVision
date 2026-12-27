@@ -21,6 +21,9 @@ The CLI selects a workflow. Workflows control decoding, inference and optional r
 | `workflows/goal.py` | Detect a photo opening or combine sparse video observations |
 | `workflows/ball.py` | Detect balls in a photo or stream observations for every video frame |
 | `detection/` | Goal geometry, video consensus, YOLO inference and ball silhouette fitting |
+| `tracking/` and `workflows/tracking.py` | Confirm one ball track and preserve observation sources through gaps |
+| `segmentation/` | Detect departures from rest and build timed shot events from tracked frames |
+| `workflows/shots.py` | Stream saved tracking JSONL or run tracking directly on video |
 | `schemas.py` | Method choices, Pydantic reports and corner ordering |
 | `visualization.py` | Inspection preview, CSV, interval plot, detector overlays and debug reports |
 
@@ -86,8 +89,37 @@ If the ellipse fit lacks support, the gradient-based circle fit samples half-pix
 
 After confirmation, `tracking/backward.py` buffers short runs of estimates and up to six later observations. It runs the same Kalman filter on negated timestamps in reverse order. Fusion requires agreement between forecasts, continuous timing and compatible scale. A newly confirmed ID immediately after a gap requires tighter agreement at the first missing sample. Original IDs and detector observations stay intact. Predictions and motion cues never initialize a track.
 
+For an already confirmed track near rest, a large residual inside the usual association gate can indicate a sudden velocity change. The filter adds velocity uncertainty propagated from the last measurement to the current position. This lets it follow a launch through short gaps without projecting the initial change as sustained acceleration. The gate, confirmation count and prediction lifetime are unchanged.
+
+## Shot segmentation
+
+`strikevision.segmentation.segment_shots(rows)` consumes an iterable of `TrackedFrame` records once and returns a `ShotReport`. It retains the events and their measured trajectories. All thresholds are provisional.
+
+1. Start fresh on a new ID, missing or non-increasing time, flagged frame, skipped index, geometry change or gap over 140 ms. Only unclipped `full` and `crop` observations can establish rest or motion. Short gaps on the same track widen the contact interval.
+2. In `segmentation/contact.py`, require at least five measurements spanning 150 ms. Check size consistency, spread around the median center, drift between early and late samples, and displacement from the first stable window. Use a consistent majority of fitted diameters for scale, falling back to median short box side. Elongated detections can support motion only.
+3. A sudden departure starts a candidate. Require at least three moving observations within 200 ms of the last rest sample, over at least 65 ms from rest. Check net motion against total path length and require at least 8.5 apparent diameters per second from rest and 6 per second of further outward progress after the initial step. These are image-space thresholds. A new stationary window must form before another launch.
+4. Record measured samples until track loss, discontinuity, another rest, four seconds of motion or end of input. Backdate a stop to the first observation in the settling window. The review range may extend 500 ms beyond the last measurement, stopping before a new launch or a discontinuity. A future trajectory solver must determine physical flight endpoints separately.
+
+See the [segmentation check](../README.md#reproduce-the-segmentation-check) for the synthetic video and limitations of the training track.
+
 ## Verification and extension
 
 `tests/test_video.py` covers ingestion and inspection. `tests/test_goal.py` exercises both goal commands, refinement and consensus. `tests/test_ball.py` covers inference and measurement with synthetic inputs. The [development benchmark](../README.md#reproduce-the-development-benchmark) uses the labeled photos independently of pytest. Keep recordings, model weights and generated outputs outside the package.
 
 Add a component when its implementation lands. Keep calibration, tracking, shot segmentation and physics independent of the CLI and debug output. The [product plan](product.md) describes how future components fit together.
+
+## Session analysis
+
+`workflows/analysis.py` joins the segmenter, camera solution and optional player evidence. Call `analyze_shots` for in-memory records or `analyze_source` for video and JSONL. The input track is consumed once. Debug output can store the track for later replay. The report keeps the original IDs after retrieval filtering.
+
+- `foot.py` runs the optional MediaPipe task in a spawned process. It samples the contact neighborhood through 220 ms after the candidate kick. Both feet need visible landmarks, a timed approach and a clear difference between competing swings for attribution. A retrieval requires the same visible wrist next to the ball at rest and moving with it for at least 120 ms, substantial displacement and no competing swing. Missing pose leaves the ball candidate intact.
+- Calibration groups repeat placements at one position before fitting, then maps each shot back to the corresponding distance. A conflicting joint fit withholds dependent measurements. Without reliable diameters the goal-only ray remains available. If video goal consensus reports instability, `workflows/local_calibration.py` resamples up to ten frames per shot. Require local agreement at the start of setup, last rest, first motion and final detection. Never pool placements from different views. Sparse samples may miss brief movement.
+- `trajectory.py` projects a sphere through the upright camera and fits the first supported path to measured centers and available fitted diameters. It integrates gravity, quadratic drag and a bounded horizontal turning term. A ground model constrains the center to one radius above the pitch. Robust least squares estimates velocity, drag, turn and contact time inside the rest-to-motion bracket. Require six observations spanning at least 150 ms and break on gaps above 80 ms. Inconsistent tails can indicate impact, occlusion or tracking failure. A truncated fit alone cannot establish which occurred.
+- A second arc can follow one well-supported ground bounce before the goal. Require consecutive measurements around the bounce, size support on both sides, at least six post-impact diameters, 150 ms of post-impact motion and clear descent followed by a rise. Refit both arcs at a common contact with the pitch, allowing loss of horizontal and vertical speed. Report `bounce_s` only on acceptance and suppress curvature across a bounce. A reversal, a goal-adjacent impact, a gap or a second incompatible collision leaves only the supported initial path.
+- Linearized sensitivity combines camera, origin and measurement errors. Deterministic Monte Carlo draws propagate the local correlated uncertainty through nonlinear motion. Per axis, take the larger of twice the local standard deviation and the simulated 95th-percentile absolute error. Reject ill-conditioned solutions, spatial bounds above 2 m or launch velocity uncertainty exceeding 15% of speed. The bounds omit systematic error and are provisional.
+- `metrics.py` interpolates a bracketed center crossing in goal-relative XYZ. Require measured support on both sides and evaluate the ball plus uncertainty against both posts and the bar throughout passage. A goal requires the entire ball beyond the plane. A miss requires clear passage outside the same boundary. Unresolved clearance remains unknown. A later rebound cannot undo observed clearance. Frame proximity flags possible contact separately.
+- Average speed uses 3D path length over elapsed time through the observed crossing or last supported sample. Flight time is measured only to a supported crossing. Peak uses the largest fitted speed over the same interval. Curvature uses maximum horizontal distance from the chord connecting the fitted endpoints, requiring a resolved turn. A null curvature does not assert a perfectly straight shot. FPS gates use the source index span divided by elapsed shot time.
+- `session.py` counts valid values separately for each statistic. Conversion excludes unknown outcomes from its denominator. Placement cells run left to right and bottom to top across a 12 × 4 grid. The upper outer edges are inclusive. Crossings outside the opening remain in the continuous list and the dispersion calculation. Origin cells use floor-based 1 m X,Z coordinates. Speed and distance bins are half-open and 5 units wide. Speed consistency uses population standard deviation and its ratio to the mean. Placement dispersion is RMS distance from the centroid.
+- `review.py` writes the diagnostic plot and optional silent video. The video preserves upright orientation and timing relative to the first frame where possible. An absent or reversed timestamp uses an increasing fallback for display only.
+
+See [analytics benchmarks](../benchmarks/analytics.md) for synthetic checks, the experimental temporal classifier and spin observability.

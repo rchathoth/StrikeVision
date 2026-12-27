@@ -10,7 +10,11 @@ from .schemas import Method
 
 app = typer.Typer(no_args_is_help=True, help="StrikeVision offline soccer video tools.")
 GoalMethod = Annotated[str, typer.Option(help="lsd, hough or both")]
+TrackingSize = Annotated[
+    int, typer.Option(help="Square input matching the model export.")
+]
 DEFAULT_MODEL = Path("debug/yolo11n.onnx")
+DEFAULT_TRACKING_MODEL = Path("debug/yolo11n-960.onnx")
 DEFAULT_CONFIDENCE = 0.25
 
 
@@ -191,10 +195,8 @@ def ball_video(
 @app.command()
 def track_ball(
     video: Path,
-    model: Path = Path("debug/yolo11n-960.onnx"),
-    size: Annotated[
-        int, typer.Option(help="Square input matching the model export.")
-    ] = 960,
+    model: Path = DEFAULT_TRACKING_MODEL,
+    size: TrackingSize = 960,
     crops: bool = True,
     bidirectional: bool = True,
     background: bool = True,
@@ -214,3 +216,81 @@ def track_ball(
             background=background,
         ):
             typer.echo(report.model_dump_json())
+
+
+@app.command()
+def segment_shots(
+    source: Annotated[Path, typer.Argument(help="A video or track-ball .jsonl file.")],
+    model: Path = DEFAULT_TRACKING_MODEL,
+    size: TrackingSize = 960,
+    crops: bool = True,
+    bidirectional: bool = True,
+    background: bool = True,
+):
+    """Segment shots and print a JSON report. Tracking options apply to video only."""
+    import av
+
+    from .workflows.shots import segment_source
+
+    with errors("Shot segmentation", av.FFmpegError, RuntimeError):
+        emit(
+            segment_source(
+                source,
+                model,
+                size,
+                crops,
+                bidirectional=bidirectional,
+                background=background,
+            )
+        )
+
+
+@app.command()
+def analyze(
+    source: Annotated[Path, typer.Argument(help="Video or saved track-ball JSONL.")],
+    model: Path = DEFAULT_TRACKING_MODEL,
+    size: TrackingSize = 960,
+    calibration: Annotated[
+        Path | None, typer.Option(help="Saved calibration JSON for the same view.")
+    ] = None,
+    poses: Annotated[
+        Path | None,
+        typer.Option(help="Timed player landmarks in upright pixels (JSONL)."),
+    ] = None,
+    pose_model: Annotated[
+        Path | None,
+        typer.Option(help="Local MediaPipe Pose Landmarker .task for video."),
+    ] = None,
+    joint: bool = True,
+    slow_motion: Annotated[
+        bool, typer.Option("--slow-motion", help="Mark capture timing unknown.")
+    ] = False,
+    goal_width_m: float = GOAL_WIDTH_M,
+    goal_height_m: float = GOAL_HEIGHT_M,
+    ball_diameter_m: float = BALL_DIAMETER_M,
+    debug: Annotated[
+        Path | None, typer.Option(help="New review output directory.")
+    ] = None,
+):
+    """Estimate shot measurements and session statistics from a fixed camera."""
+    import av
+
+    from .workflows.analysis import analyze_source
+
+    with errors("Session analysis", av.FFmpegError, RuntimeError):
+        emit(
+            analyze_source(
+                source,
+                model,
+                size=size,
+                calibration=calibration,
+                poses=poses,
+                pose_model=pose_model,
+                joint=joint,
+                slow_motion=slow_motion,
+                goal_width_m=goal_width_m,
+                goal_height_m=goal_height_m,
+                ball_diameter_m=ball_diameter_m,
+                debug=debug,
+            )
+        )

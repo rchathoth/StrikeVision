@@ -1,6 +1,6 @@
 # StrikeVision
 
-Offline soccer shooting analytics in Python. Inspect a recording, estimate a stationary camera pose, locate a goal opening or detect and track a ball.
+Offline soccer shooting analytics in Python. Analyze a stationary-ball session, review individual shots and summarize results. The pipeline is experimental and has not been validated on representative field recordings.
 
 With Python 3.12+ and uv, run from this directory
 
@@ -12,7 +12,43 @@ uv run pytest
 
 After setup, you can also use `.venv/bin/strikevision` directly. Omit `--debug` for JSON on stdout only. Choose a fresh output directory for each debug run. It receives the report, per-frame CSV, a frame interval plot when intervals exist, and an upright silent MP4 with frame numbers, source timestamps and warnings. The preview uses constant playback cadence. Use source timestamps for measurements. Failed runs may leave partial debug files.
 
-## Reading the report
+## Analyze a session
+
+Use a fixed camera with one shooter, a stationary ball and the entire empty target goal visible. Follow [ball tracking setup](#track-one-ball) for the local 960 ONNX export. Choose a fresh debug directory.
+
+```sh
+.venv/bin/strikevision analyze session.mov --debug debug/analysis
+```
+
+The command prints a versioned JSON report. The debug directory also contains `analysis.json`, a silent annotated `review.mp4`, `diagnostics.png`, calibration diagnostics under `camera/`, the raw `track.jsonl` and unfiltered `shots.json`. Omit `--debug` for JSON only. To rerun analysis without video inference, use the same recording's track and camera report.
+
+```sh
+.venv/bin/strikevision analyze debug/analysis/track.jsonl --calibration debug/analysis/camera/calibration.json
+```
+
+- `shots` contains estimates, source timing, contact bounds, measured segment limits, trajectory samples and reasons for unavailable results. Indices are zero-based. Distances use metres, times use seconds and speeds use metres per second. `speed_interval_s` shows the interval used for average speed. An incomplete path can yield a speed without a known outcome.
+- `summary` includes counts, conversion, coverage, speeds, distances, flight times, curvature, placement and origin heatmaps, foot comparisons, consistency and conversion by speed and distance. Check each valid count. An unknown outcome contributes to the shot count and reduces coverage.
+- `calibration` preserves the original goal solution. By default `joint` also tries refinement from distinct setups. Use `--no-joint` for the goal-only solution. The defaults are a 7.32 × 2.44 m opening and 0.22 m ball. Set `--goal-width-m`, `--goal-height-m` and `--ball-diameter-m` for other equipment. A saved calibration supplies its own goal dimensions.
+- Below 30 fps or with `--slow-motion`, keep the segment for review and withhold the gated shot metrics. Peak speed and curvature require at least 60 fps. RPM and spin axis stay unavailable pending independent validation.
+- Without usable calibration the engine can still identify shots and assess foot evidence. A saved track alone carries no camera geometry. Match all sidecar files to the same frames, orientation and clock. Matching dimensions cannot verify recording identity.
+
+### Optional kicking foot and retrieval checks
+
+Install the optional pose dependencies using uv. Download the local Pose Landmarker Lite model once. The pose extra uses the existing headless OpenCV installation. Use `uv sync --locked --extra pose` when resyncing an environment that needs this extra.
+
+```sh
+uv sync --locked --extra pose
+mkdir -p debug
+curl -fL https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task -o debug/pose_landmarker_lite.task
+echo '59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a  debug/pose_landmarker_lite.task' | shasum -a 256 -c -
+.venv/bin/strikevision analyze session.mov --pose-model debug/pose_landmarker_lite.task --debug debug/with-pose
+```
+
+Only contact windows run pose inference. Missing or ambiguous evidence leaves the foot unknown. Runtime pose failures appear in `warnings`. Use `--poses debug/with-pose/poses.jsonl` instead of `--pose-model` to replay saved observations. Each line contains a frame index, source timestamp, dimensions and optional anatomical ankle, toe and wrist landmarks in upright pixels with visibility scores. See [PoseFrame](src/strikevision/foot.py). Strong evidence of a hand carrying the ball removes that candidate from the summary and preserves its original ID in `retrieval_ids`. Without pose observations a quick pickup can trigger a false shot.
+
+For a reproducible run without a recording or model weights, see [synthetic session replay and evaluation](benchmarks/analytics.md). The [architecture guide](docs/architecture.md) explains the estimators and their limits.
+
+## Reading the inspection report
 
 - Top-level dimensions refer to decoded pixels before display rotation. The Python iterator `strikevision.ingestion.video.read_frames(path)` yields RGB arrays and exact timestamp fractions in seconds. Call it again for another pass. Right-angle rotation is supported. Mirrored display transforms are untested.
 - Effective FPS uses the elapsed time between the first and last decoded frames. The 30 and 60 FPS checks are strict averages. A possible gap means an interval exceeded 1.5 nominal frames. Variable-rate recordings may trigger this warning.
@@ -20,7 +56,7 @@ After setup, you can also use `.venv/bin/strikevision` directly. Omit `--debug` 
 - Inspection keeps raw tags in `camera`. For iPhone recordings, `physical_focal_length_mm` comes from the lens model and `focal_length_35mm_equivalent_mm` comes from the QuickTime equivalent focal length tag. Each field is null if its value is missing or invalid.
 - Report version 1.2 adds `intrinsics`. When `status` is `estimated`, its width, height and 3 × 3 camera matrix use upright pixels, matching goal and ball detections. When `status` is `unavailable`, the matrix is null and `reason` explains why.
 - Corrupt frames are flagged when reported by the decoder. Fatal decode errors exit with code 1. Successful inspection can still report unsuitable footage.
-- Tests use synthetic recordings. Field validation and shot metrics remain ahead. See the [product spec](docs/product.md) and [codebase architecture](docs/architecture.md).
+- Tests use synthetic recordings. Field validation remains open. See the [product spec](docs/product.md) and [codebase architecture](docs/architecture.md).
 
 ## Initial camera intrinsics
 
@@ -87,7 +123,7 @@ The debug directory includes `calibration.json` and the goal detection artifacts
 
 Use a stationary recording with one ball resting on level ground and the full goal visible. Use the local YOLO model described below. Pass `--model debug/yolo11n-960.onnx --size 960` to use the larger export. Calibration options match `calibrate`. The default size 5 ball diameter is 0.22 m. Override it with `--ball-diameter-m`.
 
-By default this command reports **the first stable ball placement**. It does not confirm that a kick followed or segment multiple shots. Check the frame range and upright median center under `stationary_ball`. The debug folder includes `distance.json`, `calibration.json` and goal diagnostics.
+By default this command reports **the first stable ball placement**. Use [shot segmentation](#segment-stationary-ball-kicks) to check for a subsequent kick or identify multiple shots. Check the frame range and upright median center under `stationary_ball`. The debug folder includes `distance.json`, `calibration.json` and goal diagnostics.
 
 - `shot.origin_m` is the ground point directly under the ball, in goal-relative XYZ metres.
 - `shot.distance_m` is the ground distance to the goal-line midpoint, including lateral offset.
@@ -195,3 +231,32 @@ The crop recovered frames 67–69. With crops disabled for comparison, backward 
 Forward predictions on frames 89–91 had errors of 4.9, 16.8 and 47.6 px. No later observations were available for reverse tracking. Background subtraction recovered foreground centers on frames 90 and 91 with errors of 2.3 and 1.8 px. Frame 89 remained a prediction. The scorer reports the 89 detector matches separately from 91 matches including foreground (`including_foreground`).
 
 This clip informed tuning. Evaluate on separate sessions before generalizing. To score a track JSONL with the same frame order and dimensions, run `.venv/bin/python benchmarks/evaluate_ball.py debug/free-kick-benchmark/track-refined.jsonl`. The scorer excludes predictions from measured hits and reports prediction errors separately. Track JSONL does not contain a source checksum, so use only the labeled clip.
+
+## Segment stationary-ball kicks
+
+Run the tracker and segmenter together, or reuse the JSONL from `track-ball` to skip video inference. Video inputs accept the same tracking options and model as `track-ball`.
+
+```sh
+.venv/bin/strikevision segment-shots session.mov > debug/shots.json
+.venv/bin/strikevision segment-shots debug/track.jsonl > debug/shots.json
+```
+
+The version 1.0 report contains `frame_count` and an ordered `shots` list. An empty list means no kick met the evidence thresholds. Frame indices are zero-based and inclusive. Times are source timestamps in seconds.
+
+- `setup` describes the stable window before launch. `origin_px` is its median ball center in upright image pixels. Repeat kicks from the same location count separately.
+- `contact_s` is the midpoint between `last_rest_s` and `first_motion_s`. Check the interval width for gaps around contact. `confirmed_frame` is the later frame that supplied enough evidence to accept the launch.
+- `observations` contains only measured full-frame and crop detections from first motion through `last_observed_frame`. Missing frame numbers are gaps. Use `review_end_frame` to inspect up to half a second of additional source footage, including possible rebounds.
+- `end_reason` records a return to rest, track loss, a discontinuity, the four-second limit or end of input. These boundaries do not establish flight time, goal-line crossing or outcome.
+
+This experimental detector assumes a fixed view and a stationary ball. Fast retrieval can resemble a kick. Slow image motion, camera movement or loss of the track around contact can hide one. Player pose and calibration are independent of this command.
+
+### Reproduce the segmentation check
+
+With the local `debug/football.jpg` texture and 960 model, choose an unused MOV path and run
+
+```sh
+.venv/bin/python benchmarks/render_shots.py debug/two-kicks.mov
+.venv/bin/strikevision segment-shots debug/two-kicks.mov
+```
+
+The 120-frame synthetic recording has two ground launches at 60 fps. Both were detected at the reference first-motion frames 24 and 84. The last measurements were frames 36 and 104, before the rendered ball disappeared after frames 47 and 107. On the saved 25 fps training track (`debug/free-kick-benchmark/track-refined.jsonl`), the detector missed the single kick. The ball center drifted by about 51 px before contact with an apparent diameter of about 18 px, so the setup no longer qualified as stationary. These development cases do not establish field accuracy.

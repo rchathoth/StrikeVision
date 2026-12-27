@@ -184,3 +184,16 @@ def test_foreground_recovery_and_no_feedback(light):
     assert bg.update(image(165), 2, estimate) == estimate
     slow = TrackPoint(source="predicted", center=(103, 100))
     assert bg.update(image(103), 1, slow) == slow
+
+
+def test_sudden_departure_keeps_association_through_a_short_gap():
+    tracker = BallTracker(640, 480)
+    for i in range(24):
+        tracker.step(i / 60, [candidate()])
+    track_id = tracker.track_id
+    tracker.step(24 / 60, [candidate(116)])
+    for i in range(25, 29):
+        assert tracker.step(i / 60, []).source == "predicted"
+    point = tracker.step(29 / 60, [candidate(196)])
+    assert point.source == "full"
+    assert tracker.track_id == track_id

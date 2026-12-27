@@ -2,7 +2,7 @@
 
 ## Phase 1 — MVP
 
-**Status** — Video inspection, goal detection and ball detection are implemented for offline review. Field validation, tracking and shot analytics remain open.
+**Status** — The offline pipeline now produces experimental shot and session reports. Synthetic checks cover the main processing stages. Field validation, training on labeled footage and independent spin validation remain open. See the [development results](../benchmarks/analytics.md).
 
 ### Product objective
 
@@ -151,7 +151,7 @@ This is a logical decomposition, not yet a fixed implementation or execution ord
 
 ### Extensibility: the standardized shot event
 
-Shot identification should be separate from physics and analytics. A stationary-shot detector and future rolling-shot detector should both produce the same logical shot event: a contact time, ball and player observations, shot origin, and post-contact trajectory evidence. The downstream analytics must not assume the ball's pre-contact velocity is always zero. The exact event schema is still open.
+Shot identification should be separate from physics and analytics. A stationary-shot detector and future rolling-shot detector should both produce the same logical shot event: a contact time, ball and player observations, shot origin, and post-contact trajectory evidence. The downstream analytics must not assume the ball's pre-contact velocity is always zero. The initial [ShotEvent](../src/strikevision/schemas.py) carries the rest and launch bracket and timed ball observations. Pose evidence is joined separately. Rolling starts will need another contact model.
 
 ## 3. Technical decisions — agreed so far
 
@@ -355,13 +355,13 @@ See the [codebase architecture](architecture.md) for the implemented modules and
 | 1. Video ingestion | Implemented with synthetic tests | Real-device validation, supported formats and orientation/timebase edge cases |
 | 2. Goal detection | Classical baseline implemented | Candidate geometry and ranking, corner refinement, frame sampling/aggregation, confidence/failure criteria, evaluation data |
 | 3. Ball detection | YOLO11n and circle fit implemented, field validation pending | YOLO variant and fine-tuning data if needed, center/radius estimation, blur/occlusion, detection confidence |
-| 4. Player detection and pose | Baseline agreed | Landmark confidence and kicking-foot attribution thresholds |
-| 5. Automatic spatial calibration | Baseline agreed | Lens model, parameter bounds, ambiguity thresholds and validation |
-| 6. Object tracking | Baseline agreed | Temporal association, motion prediction, occlusion recovery, smoothing, multi-pass offline refinement |
-| 7. Shot detection and segmentation | Baseline agreed | Stationary-ball contact detection, segment boundaries, distinguishing kicks from ball retrieval, future rolling-shot interface |
-| 8. 3D trajectory reconstruction | Baseline agreed | Fit weights, collision detection, uncertainty thresholds and spin validation |
-| 9. Individual shot analytics | Baseline agreed | Reference flight path, endpoint rules, quality thresholds, TCN evaluation and spin validation |
-| 10. Session analytics and output | Baseline agreed | Speed bands, dispersion estimator, heatmap boundary handling and exact JSON schema |
+| 4. Player detection and pose | Optional MediaPipe path implemented | Field validation of attribution and retrieval thresholds |
+| 5. Automatic spatial calibration | Goal, joint and local fallback implemented | Validate bias, pose ambiguity and camera changes on devices |
+| 6. Object tracking | Ball baseline implemented | Player association, occlusion recovery and validation on field recordings |
+| 7. Shot detection and segmentation | Stationary-ball baseline implemented | Validate contact and boundaries, distinguish fast retrieval with player context, support future rolling shots |
+| 8. 3D trajectory reconstruction | Constrained flight fit implemented | Validate collision handling, observation weights and uncertainty |
+| 9. Individual shot analytics | Geometric baseline implemented | Field validation, TCN comparison on held-out sessions and independent spin references |
+| 10. Session analytics and output | Version 1.0 implemented | Check provisional bands and reporting conventions with real sessions |
 | Cross-cutting | Stack and layout agreed | Version pins, licensing checks, benchmark fixtures, error handling and logging |
 
 ### Specific questions for later discussion

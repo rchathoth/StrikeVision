@@ -49,10 +49,22 @@ class BallTracker:
         )
 
     def _correct(self, ball, t):
+        dt = t - self.last_seen
+        residual = ball.center - self.state[:2]
+        if (
+            self.hits >= CONFIRM_COUNT
+            and np.linalg.norm(self.velocity) < 3 * self.size
+            and np.linalg.norm(residual) > max(0.35, 10 * dt) * self.size
+        ):
+            # A sudden velocity change can move a settled track outside its
+            # next gate. Allow an impulse at the preceding observation rather
+            # than extrapolating a large, persistent acceleration through a gap.
+            impulse = np.vstack([dt * np.eye(2), np.eye(2), np.zeros((2, 2))])
+            self.cov += (self.size / dt) ** 2 * impulse @ impulse.T
         self.hits += 1
         variance = max(1.5, 0.06 * extent(ball)) ** 2
         gain = self.cov[:, :2] @ np.linalg.inv(self.cov[:2, :2] + np.eye(2) * variance)
-        self.state += gain @ (ball.center - self.state[:2])
+        self.state += gain @ residual
         self.cov -= gain @ self.cov[:2]
         self.size = extent(ball)
         self.last_seen = t

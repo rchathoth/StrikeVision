@@ -252,3 +252,51 @@ class TrackedFrame(BaseModel):
     track_id: int | None
     point: TrackPoint
     crop_attempted: bool
+
+
+class ShotEvent(BaseModel):
+    """A candidate kick and its measured image-space trajectory."""
+
+    shot_id: int
+    track_id: int
+    setup: StationaryBall | None
+    origin_px: Point
+    last_rest_frame: int
+    last_rest_s: float
+    contact_s: float
+    first_motion_frame: int
+    first_motion_s: float
+    confirmed_frame: int
+    observations: list[TrackedFrame]
+    last_observed_frame: int
+    last_observed_s: float
+    end_reason: Literal[
+        "track_lost", "stationary", "discontinuity", "end_of_stream", "time_limit"
+    ]
+    review_end_frame: int
+
+
+class ShotReport(BaseModel):
+    schema_version: str = "1.0"
+    frame_count: int
+    shots: list[ShotEvent]
+
+
+class ShotMetrics(BaseModel):
+    """Estimated quantities use SI units except spin rate. Missing values are excluded."""
+
+    shot_id: int
+    origin_m: MatrixRow | None = None
+    distance_m: float | None = None
+    average_speed_mps: float | None = None
+    speed_interval_s: Point | None = None
+    peak_speed_mps: float | None = None
+    placement_m: Point | None = None
+    flight_time_s: float | None = None
+    curvature_m: float | None = None
+    spin_rpm: float | None = None
+    spin_axis: MatrixRow | None = None
+    foot: Literal["left", "right", "unknown"] = "unknown"
+    outcome: Literal["goal", "miss", "unknown"] = "unknown"
+    frame_contact: Literal["possible", "unknown"] = "unknown"
+    reasons: dict[str, str] = Field(default_factory=dict)

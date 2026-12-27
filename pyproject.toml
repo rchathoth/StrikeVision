@@ -15,9 +15,19 @@ dependencies = [
 [project.scripts]
 strikevision = "strikevision.cli:app"
 
+[project.optional-dependencies]
+pose = [
+    "mediapipe>=0.10.31,<0.11",
+]
+
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.12"]
 
 [build-system]
 requires = ["uv_build>=0.8"]
 build-backend = "uv_build"
+
+[tool.uv]
+# MediaPipe's pose tasks work with the headless cv2 already used by detection.
+# Installing both distributions would overwrite the same Python module.
+exclude-dependencies = ["opencv-contrib-python"]

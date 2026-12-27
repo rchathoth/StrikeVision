@@ -1,0 +1,6 @@
+[
+  {"first_frame": 0, "last_frame": 9, "distance_m": 11},
+  {"first_frame": 10, "last_frame": 19, "distance_m": 13},
+  {"first_frame": 20, "last_frame": 29, "distance_m": 15},
+  {"first_frame": 30, "last_frame": 39, "distance_m": 17}
+]

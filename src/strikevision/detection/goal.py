@@ -9,7 +9,15 @@ import cv2
 import numpy as np
 
 from strikevision.detection.edges import EdgeMap, supported_lines
-from strikevision.detection.refine import intersection, refine, unit
+from strikevision.detection.refine import (
+    intersection,
+    localize,
+    obstructed_foot,
+    painted_line,
+    refine,
+    tube_appearance,
+    unit,
+)
 from strikevision.schemas import GoalReport, Method, Opening
 
 
@@ -141,16 +149,31 @@ def _proposals(bars, posts, edges, diagnostics):
                 return "parallel"
         tl = intersection(bar.line, left.line)
         tr = intersection(bar.line, right.line)
-        quad = np.float32([tl, tr, right.line[1], left.line[1]])
+        bl, br = left.line[1], right.line[1]
+        if obstructed_foot(edges, left, -1) or obstructed_foot(edges, right, 1):
+            stripe = painted_line(edges, left, right)
+            if stripe is None:
+                return "obstructed_base"
+            bl, br = stripe
+        quad = np.float32([tl, tr, br, bl])
         area = cv2.contourArea(quad)
         if (quad < 2).any() or (quad >= [w - 2, h - 2]).any():
             return "outside"
         if not cv2.isContourConvex(quad) or area < 0.012 * w * h or not plausible(quad):
             return "refined_geometry"
         pairs = sum(s.thickness is not None for s in boundaries)
+        chroma, deviations = zip(
+            *(tube_appearance(edges, b, i) for b, i in zip(boundaries, [1, -1, 1]))
+        )
+        if np.linalg.norm(np.ptp(chroma, axis=0)) > 65:
+            return "inconsistent_paint"
         # Net supports often diverge much more than the front posts.
         divergence = abs(cross(unit(quad[3] - quad[0]), unit(quad[2] - quad[1])))
         quality = (0.8 * support + 0.2 * pairs / 3) * (1 - divergence)
+        # A textured line on a wall or pitch often lacks a second tube edge.
+        # Discount such outlines before the area/centrality comparison.
+        if pairs < 2:
+            quality *= 1 - min(0.25, np.median(deviations) / 60)
         if attempt is not None:
             attempt.update(quad=quad.tolist(), quality=float(quality))
         # Do not let a lone low-quality outline win simply because it is largest.
@@ -177,7 +200,8 @@ def _proposals(bars, posts, edges, diagnostics):
     return proposals
 
 
-def _rank(proposals, w, h):
+def _rank(proposals, edges):
+    h, w = edges.gx.shape
     # Prefer continuous paired edges over a tighter but truncated outline.
     unique = []
     for quality, error, area, quad, attempt in sorted(
@@ -212,8 +236,17 @@ def _rank(proposals, w, h):
         report.status = "ambiguous"
     else:
         report.status = "candidate"
+        measured = localize(edges, quad)
+        if (
+            np.all(measured >= 2)
+            and np.all(measured < [w - 2, h - 2])
+            and cv2.isContourConvex(np.float32(measured))
+            and plausible(measured)
+        ):
+            quad = measured
         report.opening = Opening.from_polygon(quad)
         if attempt is not None:
+            attempt["quad"] = quad.tolist()
             attempt["decision"] = "selected"
     return report
 
@@ -225,6 +258,23 @@ def detect_goal(
     if min(h, w) < 32:
         raise ValueError("Image must be at least 32 pixels on each side")
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    report, raw = _detect_channel(gray, rgb, method, diagnostics)
+    if report.status == "not_found":
+        # Red paint on grass may have almost no luminance contrast. Retry
+        # with red excess only when enough saturated paint is present.
+        red = cv2.subtract(rgb[:, :, 0], rgb[:, :, 1])
+        if np.count_nonzero(red >= 65) > 0.001 * w * h:
+            trace = {} if diagnostics is not None else None
+            alternate, segments_found = _detect_channel(red, rgb, method, trace)
+            if alternate.status != "not_found":
+                if diagnostics is not None:
+                    diagnostics.update(trace, channel="red_excess")
+                return alternate, segments_found
+    return report, raw
+
+
+def _detect_channel(gray, rgb, method, diagnostics):
+    h, w = gray.shape
     raw = segments(gray, method)
     edges = EdgeMap(gray, rgb)
     bars, posts = [], []
@@ -247,4 +297,4 @@ def detect_goal(
             posts=np.asarray(posts).tolist(),
         )
     proposals = _proposals(bars, posts, edges, diagnostics)
-    return _rank(proposals, w, h), raw
+    return _rank(proposals, edges), raw

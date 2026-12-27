@@ -87,6 +87,36 @@ def extend_post(edges, line, thickness, inward):
     return np.array([line[0], points[end[-1]]]), float(distance[end[-1]])
 
 
+def _post_foot(edges, line, thickness, inward):
+    """Locate the tube-to-ground transition along the post, inside both edges."""
+    axis = unit(line[1] - line[0])
+    across = -inward * perpendicular(axis)
+    # The last supported Sobel pixel can be past the true end. Look on
+    # both sides of it, requiring a consistent step across the tube.
+    offsets = np.arange(-6, 7)
+    strip = line[1] + thickness * np.linspace(0.3, 0.7, 5)[:, None] * across
+    pixels = np.rint(strip[:, None] + offsets[:, None] * axis)
+    colors = edges.colors(pixels).astype(float)
+    above = np.median(colors[:, :3], axis=1)
+    below = np.median(colors[:, -3:], axis=1)
+    change = below - above
+    contrast = np.linalg.norm(change, axis=1)
+    # Interpolate the half-contrast crossing in actual sampled coordinates.
+    level = ((colors - above[:, None]) * change[:, None]).sum(axis=2)
+    level /= np.maximum(contrast[:, None] ** 2, 1)
+    steps = (level[:, :-1] < 0.5) & (level[:, 1:] >= 0.5)
+    rows = np.flatnonzero((contrast > 65) & (steps.sum(axis=1) == 1))
+    if len(rows) < 4:
+        return line
+    j = steps[rows].argmax(axis=1)
+    fraction = (0.5 - level[rows, j]) / (level[rows, j + 1] - level[rows, j])
+    t = (pixels - line[1]) @ axis
+    ends = t[rows, j] + fraction * (t[rows, j + 1] - t[rows, j])
+    if np.ptp(ends) > 2 or abs(np.median(ends)) > 4:
+        return line
+    return np.array([line[0], line[1] + np.median(ends) * axis])
+
+
 def paired_edge(edges, line, inward, height):
     """Search both sides for a parallel edge enclosing a relatively uniform strip.
 
@@ -117,8 +147,7 @@ def paired_edge(edges, line, inward, height):
     return line + max(shift, 0) * normal, abs(shift)
 
 
-def refine(edges, line, inward, height, *, post):
-    line, thickness = paired_edge(edges, line, inward, height)
+def _fit_line(edges, line, *, precise):
     delta = line[1] - line[0]
     length = np.linalg.norm(delta)
     axis = delta / length
@@ -128,12 +157,21 @@ def refine(edges, line, inward, height, *, post):
     offsets = np.arange(-4, 5)
     strength = edges.profile(samples, axis, offsets)
     # Prefer peaks close to the proposal when several fine net edges compete.
-    peak = (strength[:, 1:-1] / (1 + 0.18 * abs(offsets[1:-1]))).argmax(axis=1) + 1
+    middle = strength[:, 1:-1]
+    if precise:
+        middle = middle * (middle >= strength[:, :-2]) * (middle >= strength[:, 2:])
+    peak = (middle / (1 + 0.18 * abs(offsets[1:-1]))).argmax(axis=1) + 1
     rows = np.arange(len(t))
     a, b, c = (strength[rows, peak + i] for i in (-1, 0, 1))
     good = (b >= MIN_GRADIENT) & (b >= a) & (b >= c)
     subpixel = 0.5 * (c - a) / np.maximum(2 * b - a - c, 1.0)
-    fit = robust_fit(t[good], (offsets[peak] + subpixel)[good])
+    # EdgeMap.profile samples integer pixels. Anchoring the interpolated
+    # peak to the floating proposal instead would preserve its rounding bias.
+    measured = offsets[peak] + subpixel
+    if precise:
+        pixels = np.rint(samples + offsets[peak, None] * normal)
+        measured = (pixels - line[0]) @ normal + subpixel
+    fit = robust_fit(t[good], measured[good])
     inliers = 0
     if fit is not None:
         (intercept, slope), count = fit
@@ -141,7 +179,90 @@ def refine(edges, line, inward, height, *, post):
         if np.max(np.abs(delta)) <= 3.5:
             line = line + delta[:, None] * normal
             inliers = count
+    return line, inliers
+
+
+def refine(edges, line, inward, height, *, post):
+    line, thickness = paired_edge(edges, line, inward, height)
+    line, inliers = _fit_line(edges, line, precise=False)
     extension = 0.0
     if post:
         line, extension = extend_post(edges, line, thickness, inward)
     return Boundary(line, edges.coverage(*line), thickness, inliers, extension)
+
+
+def localize(edges, quad):
+    """Remeasure only the selected opening, preserving proposal ranking."""
+    tl, tr, br, bl = quad.astype(float)
+    bar, _ = _fit_line(edges, np.array([tl, tr]), precise=True)
+    posts = []
+    for line, inward in ((np.array([tl, bl]), -1), (np.array([tr, br]), 1)):
+        line, count = _fit_line(edges, line, precise=True)
+        paired, thickness = paired_edge(
+            edges, line, inward, np.linalg.norm(line[1] - line[0])
+        )
+        if count and thickness and np.array_equal(paired, line):
+            line = _post_foot(edges, line, thickness, inward)
+        posts.append(line)
+    left, right = posts
+    result = np.array(
+        [intersection(bar, left), intersection(bar, right), right[1], left[1]]
+    )
+    if np.max(np.linalg.norm(result - quad, axis=1)) > 2:
+        return quad
+    return result
+
+
+def tube_appearance(edges, boundary, inward):
+    """Describe frame paint independently of shadow brightness."""
+    axis = unit(boundary.line[1] - boundary.line[0])
+    offset = -inward * perpendicular(axis) * (boundary.thickness or 3) / 2
+    samples = edges.colors(np.linspace(*boundary.line, 48)[5:-5] + offset)
+    color = np.median(samples, axis=0)
+    return color - color.mean(), np.mean(np.abs(samples - color))
+
+
+def obstructed_foot(edges, boundary, inward):
+    """A foreground contour continuing across both sides can mimic a post foot."""
+    if not boundary.thickness:
+        return False
+    top, base = boundary.line
+    axis = unit(base - top)
+    # Sample outside the tube so the post's own transition cannot trigger.
+    across = -inward * perpendicular(axis)
+    flanks = base + np.array([-0.4, 1.4])[:, None] * boundary.thickness * across
+    above = edges.colors(flanks - 5 * axis).astype(float)
+    below = edges.colors(flanks + 5 * axis).astype(float)
+    change = below - above
+    return (
+        np.linalg.norm(change, axis=1).min() > 65
+        and np.linalg.norm(below[0] - below[1]) < 28
+    )
+
+
+def painted_line(edges, left, right):
+    """Find a narrow stripe joining both feet, with turf on either side."""
+    if not (left.thickness and right.thickness):
+        return None
+    bases = np.array([left.line[1], right.line[1]])
+    axes = np.array([unit(post.line[1] - post.line[0]) for post in (left, right)])
+    # Sample across the entire opening. A sleeve or an advertising board can
+    # also be white, but should not continue as a thin stripe between posts.
+    offsets = np.arange(-2, 2.01, 0.1)
+    width = np.array([left.thickness, right.thickness])
+    rims = bases[:, None] + (width[:, None] * offsets)[:, :, None] * axes[:, None]
+    colors = edges.colors(np.linspace(*rims, 32)[2:-2]).astype(float)
+    ground = colors[:, [0, -1]]
+    if np.median(np.linalg.norm(ground[:, 0] - ground[:, 1], axis=1)) > 65:
+        return None
+    bright = (colors.mean(axis=2) > ground.mean(axis=(1, 2))[:, None] + 65) & (
+        np.ptp(colors, axis=2) < 28
+    )
+    strip = np.flatnonzero(bright.mean(axis=0) >= 0.8)
+    if (
+        not len(strip)
+        or np.ptp(strip) + 1 != len(strip)
+        or abs(np.median(offsets[strip])) > 1
+    ):
+        return None
+    return np.median(rims[:, strip], axis=1)

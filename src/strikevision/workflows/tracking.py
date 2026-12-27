@@ -2,6 +2,7 @@
 
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
+from math import isfinite
 from multiprocessing import get_context
 
 import numpy as np
@@ -11,10 +12,10 @@ from ..tracking.backward import smooth_gaps
 from ..tracking.ball import CONFIRM_COUNT, BallTracker
 
 
-def detect_crop(detector, rgb, box):
+def detect_crop(detector, rgb, box, *, threshold=0.1):
     left, top, right, bottom = box
     results = []
-    for ball in detector.detect(rgb[top:bottom, left:right], threshold=0.1):
+    for ball in detector.detect(rgb[top:bottom, left:right], threshold=threshold):
         if ball.measurement == "clipped":
             continue
         x, y = ball.center
@@ -42,18 +43,43 @@ def _setup(model, size, width, height):
     return BallDetector(model, size=size), BallTracker(width, height), Background()
 
 
-def _process(model, size, rgb, index, t, flags, crops, background):
+def _process(
+    model, size, rgb, index, t, flags, crops, background, time_scale, tile_size=None
+):
     from ..detection.width import transverse_width
 
     h, w = rgb.shape[:2]
+    if "geometry_change" in flags:
+        # A 180° turn can preserve dimensions. Discard both motion models.
+        _setup.cache_clear()
     detector, tracker, scene = _setup(model, size, w, h)
-    valid = "corrupt" not in flags
+    if "geometry_change" in flags:
+        tracker.track_id = index  # Previous IDs cannot exceed the number of frames.
+    valid = not {"corrupt", "decode_error", "geometry_change"}.intersection(flags)
     candidates = detector.detect(rgb) if valid else []
 
     def crop(box):
         return detect_crop(detector, rgb, box)
 
-    point = tracker.step(t, candidates, crop if valid and crops else None)
+    if "possible_gap" in flags:
+        tracker.step(None, [])
+    timed = t * time_scale if valid and t is not None else None
+    # A crop centered on a previous prediction cannot acquire the first
+    # small ball. Allow a native tile pass until three frames confirm it.
+    tiled = (
+        tile_size is not None
+        and tile_size < max(h, w)
+        and timed is not None
+        and not candidates
+        and (not tracker.active or tracker.hits < CONFIRM_COUNT)
+    )
+    if tiled:
+        from .ball import detect_tiles
+
+        candidates = detect_tiles(detector, rgb, tile_size, detector.confidence)
+    point = tracker.step(timed, candidates, crop if valid and crops else None)
+    if tiled and point.source == "full":
+        point.source = "crop"
     if point.observation and point.observation.diameter_px is None:
         point.transverse_width_px = transverse_width(
             rgb, point.observation, tracker.velocity
@@ -68,7 +94,7 @@ def _process(model, size, rgb, index, t, flags, crops, background):
         height=h,
         track_id=tracker.track_id if tracker.active else None,
         point=point,
-        crop_attempted=tracker.crop_attempted,
+        crop_attempted=tiled or tracker.crop_attempted,
     )
 
 
@@ -98,9 +124,22 @@ def confirmed(rows):
 
 
 def track_video(
-    path, model, size=960, crops=True, *, bidirectional=True, background=True
+    path,
+    model,
+    size=960,
+    crops=True,
+    *,
+    bidirectional=True,
+    background=True,
+    capture_time_scale: float = 1.0,
+    tile_size: int | None = None,
 ):
     from ..ingestion.video import frames, open_video
+
+    if tile_size is not None and tile_size < 128:
+        raise ValueError("Expected a tile size of at least 128 pixels")
+    if not isfinite(capture_time_scale) or capture_time_scale <= 0:
+        raise ValueError("Capture time scale must be positive and finite")
 
     with (
         open_video(path, local=True) as (src, stream),
@@ -108,7 +147,7 @@ def track_video(
     ):
 
         def results():
-            for frame in frames(src, stream, fixed=True):
+            for frame in frames(src, stream, fixed=False):
                 t = float(frame.timestamp) if frame.timestamp is not None else None
                 rgb = np.ascontiguousarray(frame.upright())
                 yield pool.submit(
@@ -121,7 +160,13 @@ def track_video(
                     frame.flags,
                     crops,
                     background,
+                    capture_time_scale,
+                    tile_size,
                 ).result()
 
         rows = confirmed(results())
-        yield from smooth_gaps(rows) if bidirectional else rows
+        yield from (
+            smooth_gaps(rows, capture_time_scale=capture_time_scale)
+            if bidirectional
+            else rows
+        )

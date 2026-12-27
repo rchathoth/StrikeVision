@@ -157,16 +157,17 @@ def _stationary(window: deque[_Sample]) -> _Rest | None:
     return _Rest(setup, last, scale, radius, noise)
 
 
-def _accelerating_contact(
-    departure: _Departure, history: deque[_Sample]
+def _refine_contact(
+    departure: _Departure, history: deque[_Sample], fast: bool
 ) -> Contact | None:
-    """Backdate a coherent gradual launch using a measured rest-to-motion fit."""
+    """Recover gradual motion and first steps hidden inside the rest tolerance."""
     first = departure.motion[0]
     latest = departure.motion[-1]
     samples = list(history)
     times = np.array([sample.time for sample in samples])
     centers = np.array([sample.center for sample in samples])
     best_linear = float("inf")
+    linear_start = None
     best_accelerating = float("inf")
     best = None
     window: deque[_Sample] = deque()
@@ -194,7 +195,9 @@ def _accelerating_contact(
             residual = displacement - basis[:, None] * coefficient
             error = float(np.sum(residual**2))
             if power == 1:
-                best_linear = min(best_linear, error)
+                if error < best_linear:
+                    best_linear = error
+                    linear_start = rest, i + 1, coefficient
             elif (
                 error < best_accelerating
                 and 2 * np.linalg.norm(coefficient) * elapsed[-1]
@@ -203,16 +206,42 @@ def _accelerating_contact(
                 best_accelerating = error
                 best = rest, i + 1
 
-    if best is None:
-        return None
-    rest, start = best
     # The same number of parameters fit both models. Require a difference
     # larger than the stationary localization noise and an adequate fit.
-    variance = max(0.5, rest.noise_px) ** 2
+    if best is not None:
+        rest, start = best
+        variance = max(0.5, rest.noise_px) ** 2
+        if (
+            best_linear - best_accelerating > 2 * variance
+            and best_accelerating <= 4 * variance * len(samples)
+        ):
+            return Contact(
+                rest.setup, rest.sample.row, tuple(s.row for s in samples[start:])
+            )
+
+    # A line may refine an independently confirmed kick, never create one.
+    # Require a measured displacement along the fitted direction. A large
+    # velocity alone cannot turn stationary jitter into a moving sample.
+    if not fast or linear_start is None:
+        return None
+    rest, start, velocity = linear_start
+    noise = max(0.5, rest.noise_px)
+    speed = np.linalg.norm(velocity)
     if (
-        best_linear - best_accelerating <= 2 * variance
-        or best_accelerating > 4 * variance * len(samples)
+        times[start] >= first.time
+        or best_linear > 4 * noise**2 * len(samples)
+        or speed < _LAUNCH_SPEED * rest.scale
+        or (centers[start] - rest.setup.center) @ velocity <= 2 * noise * speed
     ):
+        return None
+    # Extrapolate the confirmed motion alone to test the earlier sample.
+    # Otherwise that sample could pull the fitted onset into the rest window.
+    n = len(departure.motion)
+    dt = times[-n:] - times[-n:].mean()
+    along = (centers[-n:] - rest.setup.center) @ (velocity / speed)
+    slope = dt @ along / (dt @ dt)
+    expected = along.mean() + slope * (times[start] - times[-n:].mean())
+    if expected <= noise:
         return None
     return Contact(rest.setup, rest.sample.row, tuple(s.row for s in samples[start:]))
 
@@ -245,7 +274,7 @@ class ContactDetector:
             departure = self._departure
             viable, sustained, fast = departure.advance(sample)
             contact = (
-                _accelerating_contact(departure, self._history) if sustained else None
+                _refine_contact(departure, self._history, fast) if sustained else None
             )
             if fast or contact is not None:
                 self._departure = None

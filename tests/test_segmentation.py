@@ -262,3 +262,19 @@ def test_existing_rolling_motion_does_not_use_an_old_stationary_setup():
     positions += [start + i * DIAMETER / 3 for i in range(1, 31)]
 
     assert not segment_shots(_frames(positions)).shots
+
+
+def test_confirmed_fast_launch_recovers_a_small_measured_first_step():
+    # Just under the initial jump threshold, then sustained linear motion.
+    positions = [SETUP_X] * 48 + [SETUP_X + 1.1 + 3 * i for i in range(15)]
+    (shot,) = segment_shots(_frames(positions, 120)).shots
+    assert shot.first_motion_frame == 48
+    assert shot.setup.last_frame == 47
+    assert shot.observations[0].point.center == (101.1, 200)
+    assert shot.last_rest_s < (48 - 1.1 / 3) / 120 < shot.first_motion_s
+
+
+def test_unrelated_rest_jitter_does_not_move_a_confirmed_jump_earlier():
+    positions = [SETUP_X] * 47 + [SETUP_X + 1.1] + _launch(120)
+    (shot,) = segment_shots(_frames(positions, 120)).shots
+    assert shot.first_motion_frame == 48

@@ -9,14 +9,21 @@ from ..visualization import debug_writer
 
 
 def inspect_video(
-    path: Path, *, slow_motion=False, debug: Path | None = None
+    path: Path,
+    *,
+    slow_motion=False,
+    capture_time_scale: float | None = None,
+    debug: Path | None = None,
 ) -> VideoReport:
+    from .shots import validate_time_scale
+
+    scale = validate_time_scale(capture_time_scale, slow_motion=slow_motion)
     with open_video(path, local=True) as (source, stream):
         rate = stream.base_rate or stream.average_rate
         camera = read_camera_metadata(path, source, stream)
         issues = Counter()
         with debug_writer(debug, stream.average_rate or rate) as write:
-            for frame in frames(source, stream, fixed=True):
+            for frame in frames(source, stream, issues=issues):
                 if frame.index == 0:
                     first = frame.timestamp
                 issues.update(frame.flags)
@@ -29,7 +36,9 @@ def inspect_video(
         )
         fps = float((count - 1) / (frame.timestamp - first)) if valid else None
         status = "assumed_normal_speed" if valid else "invalid_timestamps"
-        capture = None if slow_motion else fps
+        if valid and capture_time_scale is not None:
+            status = "supplied_capture_scale"
+        capture = None if slow_motion or fps is None else fps / scale
         return VideoReport(
             format=source.format.name,
             codec=stream.codec_context.name,
@@ -52,6 +61,8 @@ def inspect_video(
             time_base=str(stream.time_base),
             nominal_fps=float(rate) if rate else None,
             effective_fps=fps,
+            capture_time_scale=capture_time_scale,
+            effective_capture_fps=capture,
             frame_count=count,
             issues=dict(issues),
             timing_status="unknown_capture_rate" if slow_motion else status,

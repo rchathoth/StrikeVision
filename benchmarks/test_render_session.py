@@ -59,3 +59,21 @@ def test_goal_has_antialiased_inner_edges():
         coverage = (values - 114) / (255 - 114)
         edge = start - 0.5 + coverage.sum()
         assert edge == pytest.approx(y, abs=0.07)
+
+
+@pytest.mark.parametrize(("fps", "playback"), [(30, 30), (60, 60), (120, 30)])
+def test_launch_recording_preserves_physics_when_retimed(tmp_path, fps, playback):
+    from render_shots import write_shots
+
+    path = tmp_path / "kick.mov"
+    texture = tmp_path / "texture.png"
+    Image.new("RGB", (80, 80), "white").save(texture)
+    write_shots(path, texture, through_goal=True, fps=fps, playback_fps=playback)
+    with av.open(str(path)) as source:
+        timestamps = [f.pts * f.time_base for f in source.decode(video=0)]
+    assert len(timestamps) == round(1.1 * fps)
+    capture = np.array(timestamps, dtype=float) * playback / fps
+    assert np.diff(capture) == pytest.approx(np.full(len(timestamps) - 1, 1 / fps))
+    assert capture[round(0.9 * fps) - 1] - capture[
+        round(0.4 * fps) - 1
+    ] == pytest.approx(0.5)

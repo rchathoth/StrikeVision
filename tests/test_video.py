@@ -213,3 +213,104 @@ def test_calibrate_video_cli(tmp_path):
     pose = report["solution"]["pose"]
     np.testing.assert_allclose(pose["position_m"], [3, 1.4, -9], atol=0.15)
     assert pose["reprojection_rmse_px"] < 1
+
+
+@pytest.mark.parametrize("ticks", [(0, 1, 2, 4, 6, 8, 10), (0, 1, 3, 4, 6, 7, 9, 10)])
+def test_repeated_cadence_is_not_an_isolated_gap(tmp_path, ticks):
+    path = clip(tmp_path / "vfr.mov", ticks=ticks)
+    report = inspect_video(path)
+    assert report.issues["variable_cadence"] >= 1
+    decoded = list(read_frames(path))
+    assert all(not frame.flags for frame in decoded)
+    assert [frame.timestamp for frame in decoded] == [Fraction(t, 60) for t in ticks]
+
+
+def test_gap_near_a_cadence_change(tmp_path):
+    path = clip(tmp_path / "vfr-gap.mov", ticks=(0, 1, 2, 4, 6, 13, 15, 17))
+    assert [f.index for f in read_frames(path) if "possible_gap" in f.flags] == [5]
+
+
+def test_decode_discontinuities_and_damage():
+    from types import SimpleNamespace
+
+    from strikevision.ingestion.video import frames
+
+    def packet(pts):
+        def decode():
+            if pts == "broken":
+                raise av.error.InvalidDataError(1, "bad packet")
+            raw = av.VideoFrame(24, 16)
+            raw.time_base = Fraction(1, 30)
+            raw.pts = pts
+            return [raw]
+
+        return SimpleNamespace(decode=decode, is_corrupt=False)
+
+    values = [0, 1, "broken", 2, None, 4, 4, 3]
+    source = SimpleNamespace(demux=lambda stream: map(packet, values))
+    decoded = list(frames(source, None))
+    assert [f.index for f in decoded] == list(range(7))
+    assert decoded[2].flags == ["decode_error"]
+    assert decoded[3].flags == ["missing_timestamp"]
+    assert decoded[5].flags == decoded[6].flags == ["non_increasing_timestamp"]
+    values.append("broken")
+    truncated = list(frames(source, None))
+    assert len(truncated) == len(decoded)
+    assert "decode_error" in truncated[-1].flags
+
+
+def test_validate_all_frame_geometry():
+    from types import SimpleNamespace
+
+    from strikevision.ingestion.video import fixed_geometry
+
+    def raw(rotation, width=640):
+        return SimpleNamespace(rotation=rotation, width=width, height=480)
+
+    assert len(list(fixed_geometry([raw(-90), raw(270)]))) == 2
+    for change in [raw(0), raw(-90, 641), raw(-90, 0), raw(89)]:
+        with pytest.raises(ValueError):
+            list(fixed_geometry([raw(-90), change]))
+
+
+def test_supplied_capture_time_scale(tmp_path):
+    path = clip(tmp_path / "slow.mov", rate=30)
+    report = inspect_video(path, capture_time_scale=0.25)
+    assert report.effective_fps == 30 and report.effective_capture_fps == 120
+    assert report.capture_time_scale == 0.25
+    assert report.advanced_fps_met
+    with pytest.raises(ValueError):
+        inspect_video(path, slow_motion=True, capture_time_scale=0.25)
+
+
+def test_variable_geometry_marks_each_transition(monkeypatch):
+    from types import SimpleNamespace
+
+    from strikevision.ingestion import video
+
+    def raw(i, width, rotation):
+        return SimpleNamespace(
+            rotation=rotation,
+            width=width,
+            height=16,
+            pts=i,
+            time_base=Fraction(1, 30),
+            is_corrupt=False,
+            to_ndarray=lambda format: np.zeros((16, width, 3), dtype=np.uint8),
+        )
+
+    sequence = [
+        raw(0, 32, 0),
+        raw(1, 32, 180),
+        raw(2, 32, -180),
+        raw(3, 24, 180),
+        raw(4, 32, 0),
+    ]
+    monkeypatch.setattr(video, "_decode_packets", lambda *args: iter(sequence))
+    with pytest.raises(ValueError, match="orientation"):
+        list(video.frames(None, None))
+    decoded = list(video.frames(None, None, fixed=False))
+    assert [f.index for f in decoded if f.flags == ["geometry_change"]] == [1, 3, 4]
+    sequence.append(raw(5, 32, 17))
+    with pytest.raises(ValueError, match="rotation"):
+        list(video.frames(None, None, fixed=False))

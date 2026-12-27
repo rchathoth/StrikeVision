@@ -163,7 +163,7 @@ def _trail(event: ShotEvent) -> tuple[list[int], list[Point]]:
         center = frame.point.center
         if (
             center is not None
-            and frame.point.source not in {"missing", "predicted"}
+            and frame.point.source in {"full", "crop"}
             and all(map(isfinite, center))
         ):
             indices.append(frame.frame_index)
@@ -285,7 +285,9 @@ def _save_video(video, path, events, metrics, calibration):
             local = getattr(metric, "local_calibration", None)
             image = _draw_frame(
                 frame,
-                local.opening.polygon() if local and local.opening else corners,
+                (local.opening.polygon() if local.opening else [])
+                if local
+                else corners,
                 event,
                 metric,
                 trails.get(shot_id, ([], [])),

@@ -156,3 +156,54 @@ def test_evaluation_validates_truth_and_prediction_numbers(invalid_values):
     time = values.pop("contact_s")
     with pytest.raises(ValidationError):
         evaluate([Reference(contact_s=1)], _report(_shot(time, **values)))
+
+
+def test_uncertainty_scores_include_missing_labels_and_report_bound_failures():
+    truth = [
+        Reference(contact_s=i, distance_m=10, placement_m=(0, 1), flight_time_s=0.6)
+        for i in (1, 2, 3)
+    ]
+    result = evaluate(
+        truth,
+        _report(
+            _shot(
+                1,
+                distance_m=10.25,
+                distance_std_m=0.2,
+                placement_m=(-0.2, 1.2),
+                placement_uncertainty_m=(0.1, 0.3),
+                flight_time_s=0.6,
+                flight_time_uncertainty_s=0.01,
+            ),
+            _shot(2.03, 102, distance_m=11, distance_std_m=0.3, placement_m=(0, 1)),
+        ),
+    )
+    bounds = result["uncertainty"]
+    assert bounds["distance_m"]["eligible_count"] == 3
+    assert bounds["distance_m"]["valid_count"] == 2
+    assert bounds["distance_m"]["within_count"] == 1
+    assert bounds["contact_s"]["within_count"] == 1
+    assert bounds["placement_m"]["coverage"] == pytest.approx(1 / 3)
+    assert bounds["placement_m"]["within_rate"] == 0
+    assert bounds["flight_time_s"]["within_rate"] == 1
+
+
+def test_report_reads_v1_without_new_evidence_fields():
+    report = _report(_shot(1, distance_m=10.5))
+    original = report.model_dump(exclude_none=True)
+    raw = report.model_dump()
+    raw["schema_version"] = "1.0"
+    for key in ("timing_status", "capture_time_scale", "frame_issues"):
+        raw.pop(key, None)
+    for key in (
+        "measured_count",
+        "distance_std_m",
+        "pixel_sensitivity_m",
+        "placement_uncertainty_m",
+        "flight_time_uncertainty_s",
+    ):
+        raw["shots"][0].pop(key, None)
+    restored = AnalysisReport.model_validate_json(json.dumps(raw))
+    assert restored.shots[0].distance_m == 10.5
+    assert restored.summary.model_dump(exclude_none=True) == original["summary"]
+    assert restored.shots[0].distance_std_m is None

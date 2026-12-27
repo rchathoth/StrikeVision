@@ -209,3 +209,126 @@ def test_session_excludes_nonfinite_negative_readings_but_preserves_measured_zer
 def test_summary_rejects_nonphysical_goal_dimensions(width, height):
     with pytest.raises(ValueError, match="goal dimensions"):
         summarize([], goal_width_m=width, goal_height_m=height)
+
+
+def test_advanced_denominators_follow_capture_rate_per_shot_and_foot():
+    class TimedShot(ShotMetrics):
+        effective_fps: float | None
+
+    rates = [None, 25, 30, 59.94, 60, 120]
+    shots = [
+        TimedShot(
+            shot_id=i,
+            effective_fps=fps,
+            foot="right" if i % 2 else "left",
+            peak_speed_mps=32 - i,
+            curvature_m=i,
+            spin_rpm=400,
+            reasons={"spin": "not_independently_validated"},
+        )
+        for i, fps in enumerate(rates)
+    ]
+    result = summarize(shots)
+    assert result.outcomes.total == result.outcomes.unknown == len(rates)
+    assert result.conversion.eligible_count == len(rates)
+    assert result.foot_comparison.eligible_count == len(rates)
+    assert result.average_speed_mps.eligible_count == len(rates)
+    assert result.peak_speed_mps.value == 28
+    assert result.curvature_m.value == 4.5
+    for metric in (result.peak_speed_mps, result.curvature_m):
+        assert (metric.valid_count, metric.eligible_count) == (2, 2)
+    for metric in (result.mean_spin_rpm, result.max_spin_rpm):
+        assert (metric.value, metric.valid_count, metric.eligible_count) == (None, 0, 2)
+    for foot in (result.foot_comparison.left, result.foot_comparison.right):
+        assert foot.peak_speed_mps.eligible_count == 1
+        assert foot.average_speed_mps.eligible_count == 3
+
+
+def test_invalid_speed_evidence_excluded_from_bands_and_per_foot():
+    result = summarize(
+        [
+            ShotMetrics(
+                shot_id=1, average_speed_mps=20, peak_speed_mps=15, foot="left"
+            ),
+            ShotMetrics(
+                shot_id=2,
+                average_speed_mps=25,
+                peak_speed_mps=35,
+                foot="left",
+                speed_interval_s=(1, 0),
+            ),
+            ShotMetrics(
+                shot_id=3,
+                average_speed_mps=10,
+                speed_interval_s=(0, float("nan")),
+                outcome="goal",
+            ),
+            ShotMetrics(
+                shot_id=4,
+                average_speed_mps=25,
+                reasons={"advanced": "below_60_fps"},
+                peak_speed_mps=30,
+            ),
+        ]
+    )
+    assert result.conversion.valid_count == 1
+    assert result.average_speed_mps.value == 22.5
+    assert result.speed_vs_accuracy.valid_count == 2
+    assert [b.lower for b in result.speed_vs_accuracy.bands] == [20, 25]
+    assert result.peak_speed_mps.valid_count == 0
+    assert result.peak_speed_mps.eligible_count == 3
+    assert result.foot_comparison.left.average_speed_mps.value == 20
+    assert result.foot_comparison.left.peak_speed_mps.value is None
+
+
+@pytest.mark.parametrize("width,height", [(7.32, 2.44), (5.5, 1.7)])
+def test_computed_decimal_cell_edges_assign_one_crossing_to_each_cell(width, height):
+    shots = [
+        ShotMetrics(
+            shot_id=12 * y + x,
+            placement_m=(-width / 2 + x * width / 12, y * height / 4),
+        )
+        for y in range(4)
+        for x in range(12)
+    ]
+    grid = summarize(shots, goal_width_m=width, goal_height_m=height).placement_heatmap
+    assert grid.counts == [[1] * 12 for _ in range(4)]
+    assert [c.placement_m for c in grid.crossings] == [s.placement_m for s in shots]
+    # A genuine position just below the center divider stays in the left cell.
+    assert (
+        summarize(
+            [ShotMetrics(shot_id=1, placement_m=(-1e-10, 0))]
+        ).placement_heatmap.counts[0][5]
+        == 1
+    )
+
+
+def test_explicit_unavailability_excludes_stale_readings_without_hiding_other_metrics():
+    result = summarize(
+        [
+            ShotMetrics(
+                shot_id=1,
+                average_speed_mps=19,
+                distance_m=11,
+                placement_m=(1, 1),
+                reasons={
+                    "placement_m": "uncertain_placement",
+                    "distance_m": "high_uncertainty",
+                },
+            ),
+            ShotMetrics(
+                shot_id=2,
+                average_speed_mps=25,
+                flight_time_s=0.4,
+                reasons={"timing": "unknown_capture_rate"},
+            ),
+            ShotMetrics(
+                shot_id=3, placement_m=(1, 1), placement_uncertainty_m=(float("nan"), 0)
+            ),
+        ]
+    )
+    assert result.placement_heatmap.valid_count == result.distance_m.valid_count == 0
+    assert result.conversion_by_distance.valid_count == 0
+    assert result.average_speed_mps.value == 19
+    assert result.speed_vs_accuracy.valid_count == 1
+    assert result.flight_time_s.value is None

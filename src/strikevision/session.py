@@ -2,7 +2,7 @@
 
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from math import floor, hypot, isfinite
+from math import floor, hypot, isclose, isfinite, ulp
 from statistics import mean, pstdev
 from typing import Literal
 
@@ -131,13 +131,38 @@ class SessionSummary(BaseModel):
     speed_vs_accuracy: BandedConversion
 
 
+def _advanced(shot: ShotMetrics) -> bool:
+    # Standalone ShotMetrics have no clock metadata. Their producer is
+    # responsible for gating, unless it explicitly records a timing limitation.
+    if "timing" in shot.reasons or shot.reasons.get("advanced") == "below_60_fps":
+        return False
+    if not hasattr(shot, "effective_fps"):
+        return True
+    fps = shot.effective_fps
+    return fps is not None and isfinite(fps) and fps >= 60 - 1e-6
+
+
+def _reading(shot: ShotMetrics, field: Reading) -> float | None:
+    value = getattr(shot, field)
+    if field in shot.reasons or "timing" in shot.reasons:
+        return None
+    if value is None or not isfinite(value) or value < 0:
+        return None
+    if field == "spin_rpm" and "spin" in shot.reasons:
+        return None
+    if field in ("average_speed_mps", "peak_speed_mps") and shot.speed_interval_s:
+        start, stop = shot.speed_interval_s
+        if not isfinite(start) or not isfinite(stop) or stop <= start:
+            return None
+    if field == "peak_speed_mps":
+        average = _reading(shot, "average_speed_mps")
+        if average is not None and value < average and not isclose(value, average):
+            return None
+    return value
+
+
 def _readings(shots: list[ShotMetrics], field: Reading) -> list[float]:
-    values = (getattr(shot, field) for shot in shots)
-    return [
-        value
-        for value in values
-        if value is not None and isfinite(value) and value >= 0
-    ]
+    return [value for shot in shots if (value := _reading(shot, field)) is not None]
 
 
 def _measurement(value: float | None, count: int, total: int) -> Measurement:
@@ -150,7 +175,7 @@ def _outcomes(shots: list[ShotMetrics]) -> Outcomes:
         total=len(shots),
         goals=counts["goal"],
         misses=counts["miss"],
-        unknown=counts["unknown"],
+        unknown=len(shots) - counts["goal"] - counts["miss"],
     )
 
 
@@ -179,12 +204,21 @@ def _placement(
     y_edges = [row / _PLACEMENT_ROWS * height for row in range(1, _PLACEMENT_ROWS)]
     for shot in shots:
         point = shot.placement_m
-        if point is None or not all(map(isfinite, point)):
+        if (
+            point is None
+            or "placement_m" in shot.reasons
+            or not all(map(isfinite, point))
+            or any(not isfinite(e) or e < 0 for e in shot.placement_uncertainty_m or ())
+        ):
             continue
         crossings.append(Crossing(shot_id=shot.shot_id, placement_m=point))
         x, y = point
         if -half_width <= x <= half_width and 0 <= y <= height:
-            counts[bisect_right(y_edges, y)][bisect_right(x_edges, x)] += 1
+            # Algebraically equal metric edges can differ by a rounding unit
+            # when computed from the left post versus the goal midpoint.
+            column = bisect_right(x_edges, x + ulp(width))
+            row = bisect_right(y_edges, y + ulp(height))
+            counts[row][column] += 1
         else:
             outside += 1
     return PlacementHeatmap(
@@ -217,7 +251,8 @@ def _foot_performance(shots: list[ShotMetrics]) -> FootPerformance:
     total = len(shots)
     outcomes = _outcomes(shots)
     speeds = _readings(shots, "average_speed_mps")
-    peaks = _readings(shots, "peak_speed_mps")
+    advanced = [shot for shot in shots if _advanced(shot)]
+    peaks = _readings(advanced, "peak_speed_mps")
     distances = _readings(shots, "distance_m")
     return FootPerformance(
         outcomes=outcomes,
@@ -225,7 +260,9 @@ def _foot_performance(shots: list[ShotMetrics]) -> FootPerformance:
         average_speed_mps=_measurement(
             mean(speeds) if speeds else None, len(speeds), total
         ),
-        peak_speed_mps=_measurement(max(peaks, default=None), len(peaks), total),
+        peak_speed_mps=_measurement(
+            max(peaks, default=None), len(peaks), len(advanced)
+        ),
         distance_m=_measurement(
             mean(distances) if distances else None, len(distances), total
         ),
@@ -235,7 +272,7 @@ def _foot_performance(shots: list[ShotMetrics]) -> FootPerformance:
 def _foot_comparison(shots: list[ShotMetrics]) -> FootComparison:
     groups = defaultdict(list)
     for shot in shots:
-        groups[shot.foot].append(shot)
+        groups[shot.foot if shot.foot in ("left", "right") else "unknown"].append(shot)
     return FootComparison(
         left=_foot_performance(groups["left"]),
         right=_foot_performance(groups["right"]),
@@ -248,8 +285,8 @@ def _foot_comparison(shots: list[ShotMetrics]) -> FootComparison:
 def _bands(shots: list[ShotMetrics], field: Reading, width: int) -> BandedConversion:
     groups = defaultdict(list)
     for shot in shots:
-        value = getattr(shot, field)
-        if value is not None and isfinite(value) and value >= 0:
+        value = _reading(shot, field)
+        if value is not None:
             groups[floor(value / width) * width].append(shot)
     bands = []
     for lower, group in sorted(groups.items()):
@@ -281,7 +318,8 @@ def summarize(
     Use 5 m distance bands and 5 m/s shot-average speed bands. Speed consistency
     uses population standard deviation and its ratio to the mean. Placement
     dispersion is RMS distance from the centroid of all observed crossings.
-    Non-null spin readings are treated as validated by the shot producer.
+    Advanced readings require an eligible capture rate when supplied. Standalone
+    shot producers must gate their own readings and supply only validated spin.
     """
     if not all(
         isfinite(value) and value > 0 for value in (goal_width_m, goal_height_m)
@@ -291,11 +329,12 @@ def summarize(
     total = len(shots)
     outcomes = _outcomes(shots)
     speeds = _readings(shots, "average_speed_mps")
-    peaks = _readings(shots, "peak_speed_mps")
+    advanced = [shot for shot in shots if _advanced(shot)]
+    peaks = _readings(advanced, "peak_speed_mps")
     distances = _readings(shots, "distance_m")
-    spins = _readings(shots, "spin_rpm")
+    spins = _readings(advanced, "spin_rpm")
     durations = _readings(shots, "flight_time_s")
-    curves = _readings(shots, "curvature_m")
+    curves = _readings(advanced, "curvature_m")
     average = mean(speeds) if speeds else None
     speed_std = pstdev(speeds) if speeds else None
     speed_cv = speed_std / average if average and speed_std is not None else None
@@ -310,7 +349,9 @@ def summarize(
         outcomes=outcomes,
         conversion=_conversion(outcomes),
         average_speed_mps=_measurement(average, len(speeds), total),
-        peak_speed_mps=_measurement(max(peaks, default=None), len(peaks), total),
+        peak_speed_mps=_measurement(
+            max(peaks, default=None), len(peaks), len(advanced)
+        ),
         distance_m=_measurement(
             mean(distances) if distances else None, len(distances), total
         ),
@@ -320,9 +361,13 @@ def summarize(
         flight_time_s=_measurement(
             mean(durations) if durations else None, len(durations), total
         ),
-        curvature_m=_measurement(mean(curves) if curves else None, len(curves), total),
-        mean_spin_rpm=_measurement(mean(spins) if spins else None, len(spins), total),
-        max_spin_rpm=_measurement(max(spins, default=None), len(spins), total),
+        curvature_m=_measurement(
+            mean(curves) if curves else None, len(curves), len(advanced)
+        ),
+        mean_spin_rpm=_measurement(
+            mean(spins) if spins else None, len(spins), len(advanced)
+        ),
+        max_spin_rpm=_measurement(max(spins, default=None), len(spins), len(advanced)),
         conversion_by_distance=_bands(shots, "distance_m", _DISTANCE_BAND_M),
         speed_std_mps=_measurement(speed_std, len(speeds), total),
         speed_cv=_measurement(speed_cv, len(speeds), total),

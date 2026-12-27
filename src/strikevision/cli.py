@@ -13,6 +13,19 @@ GoalMethod = Annotated[str, typer.Option(help="lsd, hough or both")]
 TrackingSize = Annotated[
     int, typer.Option(help="Square input matching the model export.")
 ]
+TileSize = Annotated[
+    int | None,
+    typer.Option(
+        min=128,
+        help="Retry small-ball acquisition in overlapping tiles of this many source pixels.",
+    ),
+]
+CaptureScale = Annotated[
+    float | None,
+    typer.Option(
+        help="Known capture seconds per playback second (0.25 for 4× slow motion)."
+    ),
+]
 DEFAULT_MODEL = Path("debug/yolo11n.onnx")
 DEFAULT_TRACKING_MODEL = Path("debug/yolo11n-960.onnx")
 DEFAULT_CONFIDENCE = 0.25
@@ -44,6 +57,7 @@ def inspect(
     slow_motion: Annotated[
         bool, typer.Option("--slow-motion", help="Mark capture timing as unknown.")
     ] = False,
+    capture_time_scale: CaptureScale = None,
 ):
     """Decode a recording and print a JSON report."""
     import av
@@ -51,7 +65,12 @@ def inspect(
     from .workflows.inspection import inspect_video
 
     with errors("Inspection", av.FFmpegError):
-        report = inspect_video(video, debug=debug, slow_motion=slow_motion)
+        report = inspect_video(
+            video,
+            debug=debug,
+            slow_motion=slow_motion,
+            capture_time_scale=capture_time_scale,
+        )
         emit(report, debug / "report.json" if debug else None)
 
 
@@ -200,10 +219,13 @@ def track_ball(
     crops: bool = True,
     bidirectional: bool = True,
     background: bool = True,
+    tile_size: TileSize = None,
+    capture_time_scale: CaptureScale = None,
 ):
     """Track one ball with timestamped observations and short predictions."""
     import av
 
+    from .workflows.shots import validate_time_scale
     from .workflows.tracking import track_video
 
     with errors("Ball tracking", av.FFmpegError, RuntimeError):
@@ -214,6 +236,8 @@ def track_ball(
             crops,
             bidirectional=bidirectional,
             background=background,
+            capture_time_scale=validate_time_scale(capture_time_scale),
+            tile_size=tile_size,
         ):
             typer.echo(report.model_dump_json())
 
@@ -226,6 +250,8 @@ def segment_shots(
     crops: bool = True,
     bidirectional: bool = True,
     background: bool = True,
+    tile_size: TileSize = None,
+    capture_time_scale: CaptureScale = None,
 ):
     """Segment shots and print a JSON report. Tracking options apply to video only."""
     import av
@@ -239,6 +265,8 @@ def segment_shots(
                 model,
                 size,
                 crops,
+                capture_time_scale=capture_time_scale,
+                tile_size=tile_size,
                 bidirectional=bidirectional,
                 background=background,
             )
@@ -271,6 +299,8 @@ def analyze(
     debug: Annotated[
         Path | None, typer.Option(help="New review output directory.")
     ] = None,
+    tile_size: TileSize = None,
+    capture_time_scale: CaptureScale = None,
 ):
     """Estimate shot measurements and session statistics from a fixed camera."""
     import av
@@ -283,6 +313,8 @@ def analyze(
                 source,
                 model,
                 size=size,
+                capture_time_scale=capture_time_scale,
+                tile_size=tile_size,
                 calibration=calibration,
                 poses=poses,
                 pose_model=pose_model,

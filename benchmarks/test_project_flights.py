@@ -84,3 +84,38 @@ def test_independent_metrics_and_no_calibration(tmp_path):
     )
     assert all(s.reasons["timing"] == "unknown_capture_rate" for s in retimed.shots)
     assert retimed.summary.average_speed_mps.value is None
+
+
+def test_retimed_source_clock_recovers_contact_pose_and_flight(tmp_path):
+    folder = tmp_path / "slow"
+    generate(folder, fps=120, seed=782)
+    for name in ["track", "poses"]:
+        path = folder / f"{name}.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        for row in rows:
+            row["timestamp_s"] *= 4
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    truth = json.loads((folder / "truth.json").read_text())
+    result = CliRunner().invoke(
+        app,
+        [
+            "analyze",
+            str(folder / "track.jsonl"),
+            "--poses",
+            str(folder / "poses.jsonl"),
+            "--calibration",
+            str(folder / "calibration.json"),
+            "--capture-time-scale",
+            "0.25",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    report = AnalysisReport.model_validate_json(result.stdout)
+    assert report.timing_status == "supplied_capture_scale"
+    assert report.capture_time_scale == 0.25
+    for shot, label in zip(report.shots, truth, strict=True):
+        assert shot.contact_s == pytest.approx(label["contact_s"], abs=1 / 120)
+        assert shot.effective_fps == pytest.approx(120)
+        assert shot.foot == label["foot"]
+        assert shot.peak_speed_mps == pytest.approx(label["peak_speed_mps"], abs=0.7)
+        assert shot.outcome == label["outcome"]

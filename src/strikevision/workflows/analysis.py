@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 from typing import Literal
 
+import numpy as np
 from pydantic import BaseModel, Field
 
 from ..calibration.distance import BALL_DIAMETER_M, estimate_distance
@@ -20,13 +21,13 @@ from ..schemas import (
     ShotMetrics,
     ShotReport,
 )
-from ..segmentation import segment_shots
 from ..session import SessionSummary, summarize
 from ..trajectory import Trajectory, reconstruct
 from ..visualization import save_report
 from .calibration import calibrate_video
+from .distance import group_placements
 from .local_calibration import local_calibrations
-from .shots import _read_track
+from .shots import _read_track, segment_recording, validate_time_scale
 from .tracking import track_video
 
 
@@ -37,6 +38,9 @@ class AnalyzedShot(ShotMetrics):
     contact_s: float
     contact_interval_s: tuple[float, float]
     effective_fps: float | None
+    measured_count: int | None = None
+    distance_std_m: float | None = None
+    pixel_sensitivity_m: float | None = None
     segment_end: str
     trajectory: Trajectory | None = None
     local_calibration: CalibrationReport | None = None
@@ -44,7 +48,15 @@ class AnalyzedShot(ShotMetrics):
 
 
 class AnalysisReport(BaseModel):
-    schema_version: Literal["1.0"] = "1.0"
+    schema_version: Literal["1.0", "1.1"] = "1.1"
+    timing_status: (
+        Literal[
+            "assumed_normal_speed", "supplied_capture_scale", "unknown_capture_rate"
+        ]
+        | None
+    ) = None
+    capture_time_scale: float | None = None
+    frame_issues: dict[str, int] = Field(default_factory=dict)
     frame_count: int
     ball_diameter_m: float
     calibration: CalibrationReport | None
@@ -56,33 +68,54 @@ class AnalysisReport(BaseModel):
 
 
 def _refine(calibration, events, diameter):
-    # Repeated attempts from one spot are separate shots, but must not
-    # artificially narrow the camera uncertainty through duplicate constraints.
-    placements, indices = [], {}
-    for event in events:
-        setup = event.setup
-        if setup is None:
-            continue
-        for i, other in enumerate(placements):
-            if math.dist(setup.center, other.center) < max(
-                4, 0.5 * (setup.diameter_px or other.diameter_px or 0)
-            ):
-                if setup.diameter_px and not other.diameter_px:
-                    placements[i] = setup
-                break
-        else:
-            i = len(placements)
-            placements.append(setup)
-        indices[event.shot_id] = i
-    fit = joint_calibration(calibration, placements, ball_diameter_m=diameter)
+    setups = {
+        event.shot_id: event.setup
+        for event in events
+        if event.setup and all(map(math.isfinite, event.setup.center))
+    }
+    placements, positions = group_placements(setups.values())
+    indices = dict(zip(setups, positions, strict=True))
+    try:
+        fit = joint_calibration(calibration, placements, ball_diameter_m=diameter)
+    except (np.linalg.LinAlgError, ArithmeticError):
+        fit = JointCalibration(
+            status="unavailable", reason="ill_conditioned", observations=placements
+        )
     return fit, indices
 
 
+def _frame_rate(event: ShotEvent, flight: Trajectory | None = None):
+    if not (
+        event.last_rest_s
+        <= event.contact_s
+        <= event.first_motion_s
+        <= event.last_observed_s
+    ):
+        return None
+    last_s, last_frame = event.last_observed_s, event.last_observed_frame
+    if flight and flight.samples:
+        # A VFR tail after the crossing or loss of the supported fit cannot
+        # qualify a low-cadence launch for advanced measurements.
+        end = next(
+            (s for s in flight.samples if s.position_m[2] >= 0), flight.samples[-1]
+        )
+        for row in event.observations:
+            if (
+                row.timestamp_s is not None
+                and row.timestamp_s >= end.timestamp_s - 1e-9
+            ):
+                last_s, last_frame = row.timestamp_s, row.frame_index
+                break
+    elapsed = last_s - event.last_rest_s
+    span = last_frame - event.last_rest_frame
+    if not math.isfinite(elapsed) or elapsed <= 0 or span <= 0:
+        return None
+    fps = span / elapsed
+    return fps if math.isfinite(fps) else None
+
+
 def _measure(event: ShotEvent, calibration, fit, index, poses, diameter, slow_motion):
-    elapsed = event.last_observed_s - event.last_rest_s
-    if not math.isfinite(elapsed) or elapsed <= 0:
-        raise ValueError("Invalid shot timestamps")
-    fps = (event.last_observed_frame - event.last_rest_frame) / elapsed
+    fps = _frame_rate(event)
     result = AnalyzedShot(
         shot_id=event.shot_id,
         contact_s=event.contact_s,
@@ -91,8 +124,15 @@ def _measure(event: ShotEvent, calibration, fit, index, poses, diameter, slow_mo
         last_observed_frame=event.last_observed_frame,
         review_end_frame=event.review_end_frame,
         segment_end=event.end_reason,
+        measured_count=sum(
+            r.point.source in ("full", "crop") and r.point.observation is not None
+            for r in event.observations
+        ),
         effective_fps=None if slow_motion else fps,
     )
+    if fps is None:
+        result.reasons["timing"] = "invalid_timestamps"
+        return result
     if slow_motion or fps < 30 - 1e-6:
         result.reasons["timing"] = (
             "unknown_capture_rate" if slow_motion else "below_30_fps"
@@ -137,17 +177,36 @@ def _measure(event: ShotEvent, calibration, fit, index, poses, diameter, slow_mo
         result.reasons["trajectory"] = "missing_metric_origin"
         return result
     result.origin_m, result.distance_m = distance.origin_m, distance.distance_m
-    flight = reconstruct(
-        event,
-        calibration,
-        distance.origin_m,
-        ball_diameter_m=diameter,
-        radial_k1=radial,
-        origin_std_m=distance.distance_std_m or distance.pixel_sensitivity_m or 0,
-    )
-    result.trajectory = flight
+    result.distance_std_m = distance.distance_std_m
+    result.pixel_sensitivity_m = distance.pixel_sensitivity_m
+    try:
+        flight = reconstruct(
+            event,
+            calibration,
+            distance.origin_m,
+            ball_diameter_m=diameter,
+            radial_k1=radial,
+            origin_std_m=distance.distance_std_m
+            or (
+                0
+                if calibration.intrinsics.method == "goal_geometry"
+                else distance.pixel_sensitivity_m or 0
+            ),
+            joint=fit if fit and fit.status == "estimated" else None,
+        )
+    except (np.linalg.LinAlgError, ArithmeticError):
+        result.reasons["trajectory"] = "ill_conditioned"
+        return result
     if flight.status == "estimated":
+        fps = result.effective_fps = _frame_rate(event, flight)
+        if fps is None or fps < 30 - 1e-6:
+            result.origin_m = result.distance_m = None
+            result.distance_std_m = result.pixel_sensitivity_m = None
+            result.foot = "unknown"
+            result.reasons = {"timing": "below_30_fps" if fps else "invalid_timestamps"}
+            return result
         result.contact_s = flight.samples[0].timestamp_s
+    result.trajectory = flight
     measure_flight(
         result,
         flight,
@@ -174,12 +233,25 @@ def analyze_shots(
     """Analyze segmented observations without decoding or loading model weights."""
     if not math.isfinite(ball_diameter_m) or ball_diameter_m <= 0:
         raise ValueError("Expected a positive finite ball diameter")
+    validate_time_scale(report.capture_time_scale, slow_motion=slow_motion)
+    warnings = []
+    if report.frame_issues.get("geometry_change"):
+        warnings.append("Image geometry changed. Shared camera calibration disabled.")
+        if calibration:
+            goal_width_m, goal_height_m = (
+                calibration.goal_width_m,
+                calibration.goal_height_m,
+            )
+        calibration = None
     poses = poses or []
     local_views = local_views or {}
     retrievals = {
         event.shot_id
         for event in report.shots
-        if poses and not slow_motion and is_retrieval(event, poses)
+        if poses
+        and not slow_motion
+        and _frame_rate(event) is not None
+        and is_retrieval(event, poses)
     }
     events = [s for s in report.shots if s.shot_id not in retrievals]
     fit, indices = None, {}
@@ -188,14 +260,17 @@ def analyze_shots(
             calibration.goal_width_m,
             calibration.goal_height_m,
         )
-        intrinsics = calibration.intrinsics
-        if intrinsics.matrix and any(
-            (r.width, r.height) != (intrinsics.width, intrinsics.height)
+        if calibration.image_size and any(
+            (r.width, r.height) != calibration.image_size
             for shot in report.shots
             for r in shot.observations
         ):
             raise ValueError("Track and calibration use different image dimensions")
-        shared = [e for e in events if e.shot_id not in local_views]
+        shared = [
+            e
+            for e in events
+            if e.shot_id not in local_views and (_frame_rate(e) or 0) >= 30 - 1e-6
+        ]
         if (
             joint
             and shared
@@ -213,15 +288,14 @@ def analyze_shots(
                 goal_height_m,
             ):
                 raise ValueError("Local calibration uses different goal dimensions")
-            if local.intrinsics.matrix and any(
-                (r.width, r.height) != (local.intrinsics.width, local.intrinsics.height)
-                for r in event.observations
+            if local.image_size and any(
+                (r.width, r.height) != local.image_size for r in event.observations
             ):
                 raise ValueError(
                     "Track and local calibration use different image dimensions"
                 )
             refinement, index = None, None
-            if joint and not slow_motion:
+            if joint and not slow_motion and (_frame_rate(event) or 0) >= 30 - 1e-6:
                 refinement, mapping = _refine(local, [event], ball_diameter_m)
                 index = mapping.get(event.shot_id)
         shot = _measure(
@@ -236,7 +310,29 @@ def analyze_shots(
         if local:
             shot.local_calibration, shot.local_joint = local, refinement
         shots.append(shot)
+    if slow_motion:
+        warnings.append(
+            "Original capture rate unknown. Contact times use playback seconds and shot detection may be incomplete."
+        )
+    if report.frame_issues:
+        warnings.append(
+            "Frame issues detected. Check frame_issues for counts and affected timing."
+        )
+    if not report.shots:
+        warnings.append("No stationary launches confirmed.")
+    if fit and fit.rejected_observations:
+        warnings.append("Inconsistent placements excluded from joint calibration.")
     return AnalysisReport(
+        timing_status="unknown_capture_rate"
+        if slow_motion
+        else (
+            "supplied_capture_scale"
+            if report.capture_time_scale is not None
+            else "assumed_normal_speed"
+        ),
+        capture_time_scale=report.capture_time_scale,
+        frame_issues=report.frame_issues,
+        warnings=warnings,
         frame_count=report.frame_count,
         retrieval_ids=sorted(retrievals),
         ball_diameter_m=ball_diameter_m,
@@ -254,16 +350,20 @@ def analyze_source(
     model: Path,
     *,
     size=960,
+    tile_size: int | None = None,
     calibration: Path | None = None,
     poses: Path | None = None,
     pose_model: Path | None = None,
     joint=True,
     slow_motion=False,
+    capture_time_scale: float | None = None,
     debug: Path | None = None,
     goal_width_m=GOAL_WIDTH_M,
     goal_height_m=GOAL_HEIGHT_M,
     ball_diameter_m=BALL_DIAMETER_M,
 ) -> AnalysisReport:
+    factor = validate_time_scale(capture_time_scale, slow_motion=slow_motion)
+    clock = {"capture_time_scale": factor} if factor != 1 else {}
     video = None if source.suffix.lower() == ".jsonl" else source
     if pose_model and (not video or poses):
         raise ValueError("Use --pose-model with video only, without --poses")
@@ -274,17 +374,27 @@ def analyze_source(
         raise ValueError("Ball and goal dimensions must be positive and finite")
     if debug:
         debug.mkdir(parents=True)
+    warnings = []
     camera = None
     if calibration:
         camera = CalibrationReport.model_validate_json(calibration.read_bytes())
     elif video:
-        camera = calibrate_video(
-            video,
-            goal_width_m=goal_width_m,
-            goal_height_m=goal_height_m,
-            debug=debug / "camera" if debug else None,
-        )
-    rows = track_video(video, model, size) if video else _read_track(source)
+        try:
+            camera = calibrate_video(
+                video,
+                goal_width_m=goal_width_m,
+                goal_height_m=goal_height_m,
+                debug=debug / "camera" if debug else None,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            warnings.append(f"Automatic calibration unavailable: {exc}")
+    if video:
+        options = dict(clock)
+        if tile_size is not None:
+            options["tile_size"] = tile_size
+        rows = track_video(video, model, size, **options)
+    else:
+        rows = _read_track(source)
     if debug and video:
         with (debug / "track.jsonl").open("w") as out:
 
@@ -293,25 +403,36 @@ def analyze_source(
                     out.write(row.model_dump_json() + "\n")
                     yield row
 
-            events = segment_shots(save_tracks())
+            events = segment_recording(save_tracks(), capture_time_scale)
     else:
-        events = segment_shots(rows)
-    landmarks = read_poses(poses) if poses else []
-    warnings = []
+        events = segment_recording(rows, capture_time_scale)
+    landmarks = []
+    if poses and not slow_motion:
+        try:
+            landmarks = read_poses(poses)
+        except (OSError, ValueError) as exc:
+            warnings.append(f"Pose file unavailable: {exc}")
     if pose_model and not slow_motion:
         try:
-            landmarks = video_poses(video, pose_model, events.shots)
+            landmarks = video_poses(video, pose_model, events.shots, **clock)
         except (OSError, ValueError, RuntimeError) as exc:
             warnings.append(f"Pose inference unavailable: {exc}")
         if debug:
             (debug / "poses.jsonl").write_text(
                 "".join(p.model_dump_json() + "\n" for p in landmarks)
             )
-    views = (
-        local_calibrations(video, camera, events.shots)
-        if video and camera and not slow_motion
-        else {}
-    )
+    if factor != 1:
+        landmarks = [
+            p.model_copy(update={"timestamp_s": p.timestamp_s * factor})
+            for p in landmarks
+        ]
+    views = {}
+    fixed = not events.frame_issues.get("geometry_change")
+    if video and camera and not slow_motion and fixed:
+        try:
+            views = local_calibrations(video, camera, events.shots)
+        except (OSError, ValueError, RuntimeError) as exc:
+            warnings.append(f"Local calibration unavailable: {exc}")
     analysis = analyze_shots(
         events,
         camera,
@@ -330,5 +451,11 @@ def analyze_source(
         save_report(debug / "shots.json", events)
         save_report(debug / "analysis.json", analysis)
         accepted = [e for e in events.shots if e.shot_id not in analysis.retrieval_ids]
-        save_review(video, debug, accepted, analysis.shots, camera)
+        save_review(
+            video if fixed else None,
+            debug,
+            accepted,
+            analysis.shots,
+            analysis.calibration,
+        )
     return analysis

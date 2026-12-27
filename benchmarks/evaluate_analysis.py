@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from math import dist
+from math import dist, isfinite
 from pathlib import Path
 from statistics import mean
 from typing import Annotated, Literal
@@ -96,6 +96,47 @@ def _numeric(field, truth, paired):
     }
 
 
+def _bounds(field, truth, pairs):
+    """Compare truth with reported intervals, retaining unmatched labels in coverage."""
+    eligible = sum(getattr(row, field) is not None for row in truth)
+    checks = []
+    for reference, shot in pairs:
+        actual, estimate = getattr(reference, field), getattr(shot, field)
+        if actual is None or estimate is None:
+            continue
+        if field == "contact_s":
+            start, stop = shot.contact_interval_s
+            if isfinite(start) and isfinite(stop) and start <= stop:
+                checks.append(start <= actual <= stop)
+        elif field == "placement_m":
+            bounds = shot.placement_uncertainty_m
+            if bounds and all(isfinite(v) and v >= 0 for v in bounds):
+                checks.append(
+                    all(
+                        abs(x - y) <= b
+                        for x, y, b in zip(actual, estimate, bounds, strict=True)
+                    )
+                )
+        else:
+            error = (
+                shot.distance_std_m
+                if field == "distance_m"
+                else shot.flight_time_uncertainty_s
+            )
+            if error is not None and isfinite(error) and error >= 0:
+                checks.append(
+                    abs(actual - estimate)
+                    <= (2 * error if field == "distance_m" else error)
+                )
+    return {
+        "eligible_count": eligible,
+        "valid_count": len(checks),
+        "coverage": len(checks) / eligible if eligible else None,
+        "within_count": sum(checks),
+        "within_rate": mean(checks) if checks else None,
+    }
+
+
 def evaluate(
     truth: list[Reference],
     report: AnalysisReport,
@@ -117,6 +158,7 @@ def evaluate(
         tolerance_s,
     )
     paired = [(truth[i], predictions[j]) for i, j in indices]
+    observations = [(truth[i], report.shots[j]) for i, j in indices]
     timing = [
         1000 * (shot.contact_s - reference.contact_s) for reference, shot in paired
     ]
@@ -133,6 +175,10 @@ def evaluate(
         "unknown_outcome": _abstention(truth, paired),
         "foot": _category("foot", truth, paired),
         "numeric": {field: _numeric(field, truth, paired) for field in _NUMERIC_FIELDS},
+        "uncertainty": {
+            field: _bounds(field, truth, observations)
+            for field in ("contact_s", "distance_m", "flight_time_s", "placement_m")
+        },
     }
 
 

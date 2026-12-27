@@ -17,7 +17,9 @@ MatrixRow = tuple[float, float, float]
 
 class EstimatedIntrinsics(BaseModel):
     status: Literal["estimated"] = "estimated"
-    method: Literal["35mm_equivalent_diagonal", "joint"] = "35mm_equivalent_diagonal"
+    method: Literal["35mm_equivalent_diagonal", "joint", "goal_geometry"] = (
+        "35mm_equivalent_diagonal"
+    )
     width: int
     height: int
     matrix: tuple[MatrixRow, MatrixRow, MatrixRow]
@@ -53,6 +55,8 @@ class VideoReport(BaseModel):
     time_base: str
     nominal_fps: float | None
     effective_fps: float | None
+    effective_capture_fps: float | None = None
+    capture_time_scale: float | None = None
     frame_count: int
     issues: dict[str, int]
     timing_status: str
@@ -136,7 +140,11 @@ class PoseEstimate(BaseModel):
 
 
 class CalibrationReport(BaseModel):
-    schema_version: str = "1.1"
+    schema_version: str = "1.2"
+    samples: list[GoalSample] = Field(default_factory=list, exclude=True)
+    image_width: int | None = Field(default=None, gt=0)
+    image_height: int | None = Field(default=None, gt=0)
+    pixel_aspect_ratio: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     goal_width_m: float = Field(gt=0, allow_inf_nan=False)
     goal_height_m: float = Field(gt=0, allow_inf_nan=False)
     goal_status: GoalConsensusStatus
@@ -144,6 +152,14 @@ class CalibrationReport(BaseModel):
     intrinsics: EstimatedIntrinsics | UnavailableIntrinsics
     solution: PoseEstimate
     corner_jitter_px: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @property
+    def image_size(self) -> tuple[int, int] | None:
+        if self.intrinsics.status == "estimated":
+            return self.intrinsics.width, self.intrinsics.height
+        if self.image_width and self.image_height:
+            return self.image_width, self.image_height
+        return None
 
 
 class DistanceEstimate(BaseModel):
@@ -168,6 +184,9 @@ class DistanceEstimate(BaseModel):
     distance_m: float | None = None
     pixel_sensitivity_m: float | None = None
     distance_std_m: float | None = None
+    # In-memory joint camera and X,Z covariance for trajectory propagation.
+    calibration_covariance: list[list[float]] | None = Field(default=None, exclude=True)
+    diameter_sensitivity: list[float] | None = Field(default=None, exclude=True)
 
 
 class StationaryBall(BaseModel):
@@ -194,6 +213,7 @@ class JointCalibration(BaseModel):
         | None
     ) = None
     observations: list[StationaryBall] = Field(default_factory=list)
+    rejected_observations: list[int] = Field(default_factory=list)
     shots: list[DistanceEstimate] = Field(default_factory=list)
     pose: CameraPose | None = None
     intrinsics: EstimatedIntrinsics | None = None
@@ -278,6 +298,8 @@ class ShotEvent(BaseModel):
 
 class ShotReport(BaseModel):
     schema_version: str = "1.0"
+    capture_time_scale: float | None = None
+    frame_issues: dict[str, int] = Field(default_factory=dict)
     frame_count: int
     shots: list[ShotEvent]
 
@@ -292,7 +314,11 @@ class ShotMetrics(BaseModel):
     speed_interval_s: Point | None = None
     peak_speed_mps: float | None = None
     placement_m: Point | None = None
+    placement_uncertainty_m: Point | None = None
     flight_time_s: float | None = None
+    flight_time_uncertainty_s: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False
+    )
     curvature_m: float | None = None
     spin_rpm: float | None = None
     spin_axis: MatrixRow | None = None

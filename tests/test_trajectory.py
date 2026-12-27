@@ -5,12 +5,15 @@ import pytest
 from scipy.integrate import odeint
 from test_pose import K, project
 
+from strikevision.calibration.joint import joint_calibration
 from strikevision.calibration.pose import estimate_pose
+from strikevision.metrics import measure_flight
 from strikevision.schemas import (
     BallCandidate,
     CalibrationReport,
     Opening,
     ShotEvent,
+    ShotMetrics,
     StationaryBall,
     TrackedFrame,
     TrackPoint,
@@ -35,6 +38,8 @@ def _shot(
     impact=None,
     bounce=None,
     bounce_launch_y=1.8,
+    launch_mps=None,
+    impulses=(),
 ):
     """Use an independent ODE solver and a sampled sphere silhouette."""
     corners, axes = project(camera, roll=0.06)
@@ -61,8 +66,17 @@ def _shot(
     launch = [2, 0, 22] if ground else LAUNCH
     if bounce:
         launch = [2, bounce_launch_y, 22]
+    if launch_mps is not None:
+        launch = launch_mps
     radius = diameter / 2
     states = odeint(derivatives, [0, radius, -11, *launch], times)
+    initial, previous = states[0], 0
+    for hit, velocity in impulses:
+        contact = odeint(derivatives, initial, [0, hit - previous])[-1, :3]
+        initial = [*contact, *velocity]
+        after = times > hit
+        states[after] = odeint(derivatives, initial, np.r_[0, times[after] - hit])[1:]
+        previous = hit
     if bounce:
         hit = 2 * launch[1] / 9.81
         p = np.array([2 * hit, radius, -11 + 22 * hit])
@@ -290,3 +304,144 @@ def test_no_continuation_across_unresolved_bounce(fault):
     assert result.bounce_s is None
     assert result.end_reason == "impact"
     assert result.samples[-1].position_m[2] < 0
+
+
+def _score(flight, fps=60):
+    result = ShotMetrics(shot_id=1)
+    measure_flight(
+        result,
+        flight,
+        fps=fps,
+        goal_width_m=7.32,
+        goal_height_m=2.44,
+        ball_diameter_m=0.22,
+    )
+    return result
+
+
+@pytest.mark.parametrize("source", ["center", "size"])
+def test_isolated_corruption_recovers_only_measured_evidence(source):
+    shot, calibration, _ = _shot(noise=0.2)
+    row = shot.observations[13]
+    if source == "size":
+        row.point.observation.diameter_px *= 2
+    else:
+        x, y = row.point.observation.center
+        row.point.observation.center = (x + 35, y - 15)
+    result = reconstruct(shot, calibration, ORIGIN, origin_std_m=0.3)
+    assert _score(result).outcome == "goal"
+    assert result.diameter_count == len(shot.observations) - 1
+    assert (row.timestamp_s in [s.timestamp_s for s in result.samples]) == (
+        source == "size"
+    )
+    assert not result.interactions
+
+
+@pytest.mark.parametrize(
+    ("target", "outgoing", "kind", "outcome"),
+    [
+        ((3.66, 1, -0.11), (-3, 0, -12), "post", "unknown"),
+        ((1, 2.44, -0.11), (-1, -4, -11), "crossbar", "unknown"),
+        ((1, 1, 2), (-2, 0, -11), "rebound", "goal"),
+        ((-3.57, 1, -0.064), (14, 1, 9), "post", "unknown"),
+        ((5.7, 1, 2.5), (5, 0, -10), "rebound", "miss"),
+    ],
+)
+def test_resolved_frame_and_rebound_segments(target, outgoing, kind, outcome):
+    hit = (target[2] + 11) / 22
+    launch = (target[0] / hit, (target[1] - 0.11) / hit + 4.905 * hit, 22)
+    shot, calibration, _ = _shot(
+        launch_mps=launch, impulses=((hit, outgoing),), duration=hit + 0.23, noise=0.15
+    )
+    flight = reconstruct(shot, calibration, ORIGIN, origin_std_m=0.3)
+    assert [event.kind for event in flight.interactions] == [kind]
+    impact = flight.interactions[0].sample
+    assert impact.timestamp_s == pytest.approx(1 + hit, abs=0.005)
+    assert impact.velocity_mps[2] > 0
+    assert flight.samples[-1].velocity_mps[2] * outgoing[2] > 0
+    assert [s.timestamp_s for s in flight.samples[1:]] == pytest.approx(
+        [r.timestamp_s for r in shot.observations]
+    )
+    shot = _score(flight)
+    assert shot.outcome == outcome
+    if kind in ("post", "crossbar"):
+        assert shot.frame_contact == "possible"
+    if outcome in ("goal", "miss"):
+        assert shot.flight_time_s == pytest.approx(0.5, abs=0.02)
+        assert shot.speed_interval_s[1] < impact.timestamp_s
+    elif outgoing[2] < 0:
+        assert shot.flight_time_s is None
+        assert shot.speed_interval_s[1] == impact.timestamp_s
+
+
+@pytest.mark.parametrize("pitch", [True, False])
+def test_bounce_then_second_supported_contact(pitch):
+    if pitch:
+        launch = (2, 1.7, 16)
+        outgoing = (1.7, 1.45, 13.6)
+        last = (1.445, 1.16, 11.56)
+        span = 2 * outgoing[1] / 9.81
+    else:
+        launch = (2, 1.95, 22)
+        outgoing = (1.7, 1.72, 18.7)
+        last = (-2, 1, -11)
+        span = 0.235
+    first = 2 * launch[1] / 9.81
+    second = first + span
+    shot, cam, _ = _shot(
+        launch_mps=launch,
+        impulses=((first, outgoing), (second, last)),
+        duration=second + 0.21,
+        noise=0.1,
+    )
+    flight = reconstruct(shot, cam, ORIGIN, origin_std_m=0.3)
+    assert [x.kind for x in flight.interactions] == [
+        "ground_bounce",
+        "ground_bounce" if pitch else "rebound",
+    ]
+    assert [x.sample.timestamp_s for x in flight.interactions] == pytest.approx(
+        [1 + first, 1 + second], abs=0.005
+    )
+    assert flight.bounce_s == flight.interactions[0].sample.timestamp_s
+    assert flight.samples[-1].timestamp_s == pytest.approx(shot.last_observed_s)
+    assert flight.samples[-1].velocity_mps[2] * last[2] > 0
+    metrics = _score(flight)
+    assert metrics.outcome == "goal"
+    assert metrics.curvature_m is None
+    assert metrics.flight_time_uncertainty_s > 0
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_joint_covariance_and_unstable_origin(fixed):
+    shot, cam, _ = _shot(noise=0.12)
+    joint = joint_calibration(cam, [shot.setup], fix_focal=fixed)
+    assert joint.status == "estimated"
+    cam.solution.pose = joint.pose
+    cam.intrinsics = joint.intrinsics
+    placement = joint.shots[0]
+    kwargs = {
+        "radial_k1": joint.radial_k1,
+        "origin_std_m": placement.distance_std_m,
+        "joint": joint,
+    }
+    flight = reconstruct(shot, cam, placement.origin_m, **kwargs)
+    assert flight.status == "estimated", flight.reason
+    assert flight.crossing_uncertainty_m is not None
+    assert flight.contact_uncertainty_s > 0
+    assert flight == reconstruct(shot, cam, placement.origin_m, **kwargs)
+    placement.calibration_covariance[0][0] = -1
+    invalid = reconstruct(shot, cam, placement.origin_m, **kwargs)
+    assert invalid.reason == "ill_conditioned"
+    assert not invalid.samples
+
+
+def test_opening_focal_is_not_an_independent_metadata_prior():
+    shot, calibration, _ = _shot(camera=(7, 2, -18))
+    known = reconstruct(shot, calibration, ORIGIN)
+    assert known.status == "estimated"
+    calibration.intrinsics.method = "goal_geometry"
+    derived = reconstruct(shot, calibration, ORIGIN)
+    assert (
+        derived.reason == "high_uncertainty"
+        or derived.speed_std_mps > known.speed_std_mps
+    )

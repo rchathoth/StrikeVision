@@ -1,25 +1,23 @@
 """Supported shot motion in goal-relative metres and decoded seconds."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 import numpy as np
 from pydantic import BaseModel, Field
-from scipy.integrate import solve_ivp
-from scipy.optimize import least_squares
-from scipy.spatial.transform import Rotation
+from scipy.optimize import OptimizeResult, least_squares
 
+from ._flight_model import _GRAVITY, Change, Scene, piecewise, weighted
+from ._flight_uncertainty import Uncertainty, joint_noise, propagate
 from .calibration.distance import BALL_DIAMETER_M
-from .calibration.joint import _project
 from .calibration.pose import goal_points
-from .schemas import CalibrationReport, MatrixRow, ShotEvent
+from .schemas import CalibrationReport, JointCalibration, MatrixRow, Point, ShotEvent
 
 # Provisional evidence requirements. A short occlusion does not create samples.
 _MAX_GAP_S = 0.08
 _MIN_SAMPLES = 6
 _MIN_SPAN_S = 0.15
-_GRAVITY = 9.81
 
 
 class FlightSample(BaseModel):
@@ -28,6 +26,13 @@ class FlightSample(BaseModel):
     velocity_mps: MatrixRow
     uncertainty_m: float
     axis_uncertainty_m: MatrixRow | None = None
+
+
+class Interaction(BaseModel):
+    """Inferred impulse instant and inbound state, separate from measured samples."""
+
+    kind: Literal["ground_bounce", "post", "crossbar", "rebound", "deflection"]
+    sample: FlightSample
 
 
 class Trajectory(BaseModel):
@@ -39,56 +44,57 @@ class Trajectory(BaseModel):
     reprojection_rmse_px: float | None = None
     diameter_count: int = 0
     speed_std_mps: float | None = None
+    contact_uncertainty_s: float | None = None
+    crossing_uncertainty_m: Point | None = None
     lateral_acceleration_mps2: float | None = None
     drag_per_m: float | None = None
     bounce_s: float | None = None
+    interactions: list[Interaction] = Field(default_factory=list)
 
 
 @dataclass
-class _Scene:
-    origin: np.ndarray
-    radius: float
-    corners: np.ndarray
-    camera: np.ndarray
-    axes: np.ndarray
-    focal: np.ndarray
-    principal: np.ndarray
-    k1: float
+class _Solution:
+    fit: OptimizeResult
+    states: np.ndarray
+    rmse: float
+    ground: bool
+    rows: np.ndarray
+    changes: tuple[Change, ...] = ()
+    bounds: Uncertainty | None = None
+    interactions: list[Interaction] = field(default_factory=list)
 
-    def project(self, positions, delta=None):
-        # Perturbations for calibration sensitivity: camera translation and
-        # rotation, fractional focal length, k1 and ground origin in X,Z.
-        if delta is None:
-            delta = np.zeros(10)
-        world = np.vstack((self.corners, positions + [delta[8], 0, delta[9]]))
-        axes = self.axes
-        if np.any(delta[3:6]):
-            axes = Rotation.from_rotvec(delta[3:6]).as_matrix() @ axes
-        camera = (world - self.camera - delta[:3]) @ axes.T
-        pixels, sizes = _project(
-            camera,
-            self.focal * (1 + delta[6]),
-            self.principal,
-            self.k1 + delta[7],
-            self.radius,
+    def validate(self, scene, shot, calibration, origin_std):
+        self.bounds = propagate(
+            scene,
+            shot,
+            calibration,
+            origin_std,
+            self.rows,
+            self.fit,
+            self.states,
+            self.ground,
+            self.changes,
         )
-        return pixels, sizes, camera[4:]
+        return self.bounds.supported(self.states)
 
 
 def _measurements(shot, intrinsics):
     rows = []
     previous = shot.contact_s
+    previous_frame = shot.last_rest_frame
     for row in shot.observations:
         point, t = row.point, row.timestamp_s
         ball = point.observation
         if (
             row.flags
             or row.track_id != shot.track_id
+            or row.frame_index <= previous_frame
             or t is None
             or not 0 < t - previous <= _MAX_GAP_S
             or (row.width, row.height) != (intrinsics.width, intrinsics.height)
         ):
             break
+        previous_frame = row.frame_index
         if (
             not ball
             or point.source not in ("full", "crop")
@@ -99,6 +105,10 @@ def _measurements(shot, intrinsics):
         if not (0 <= u < row.width and 0 <= v < row.height):
             break
         size = ball.diameter_px if ball.measurement in ("circle", "ellipse") else None
+        if size is not None and not 0 < size <= min(row.width, row.height):
+            size = None
+        if not 0 < ball.confidence <= 1:
+            continue
         quality = math.sqrt(max(0.1, ball.confidence))
         rows.append(
             (
@@ -115,59 +125,6 @@ def _measurements(shot, intrinsics):
     return np.array(rows)
 
 
-def _integrate(initial, times, drag, turn, ground, time_scale=1.0):
-    """Integrate one or many paths with quadratic drag and a horizontal turn."""
-    gravity = 0 if ground else _GRAVITY
-
-    def rhs(_, state):
-        x, y, z = state.reshape(initial.shape)[3:]
-        resistance = drag * np.sqrt(x * x + y * y + z * z)
-        derivative = np.array(
-            [
-                x,
-                y,
-                z,
-                turn * z - resistance * x,
-                -gravity - resistance * y,
-                -turn * x - resistance * z,
-            ]
-        )
-        return (derivative * time_scale).ravel()
-
-    result = solve_ivp(
-        rhs, (0, times[-1]), initial.ravel(), t_eval=times, rtol=1e-7, atol=1e-8
-    )
-    if not result.success:
-        raise ValueError("integration failed")
-    return result.y.T.reshape(-1, *initial.shape)
-
-
-def _states(parameters, times, origin, ground):
-    vx, vz, drag, turn, offset, *vertical = parameters
-    initial = np.array([*origin, vx, 0 if ground else vertical[0], vz])
-    return np.vstack((initial, _integrate(initial, times - offset, drag, turn, ground)))
-
-
-def _bounced(parameters, times, origin, split):
-    """One contact at pitch height. Samples remain at measured timestamps."""
-    retention, restitution, hit = parameters[6:]
-    pre = _states(parameters[:6], np.r_[times[:split], hit], origin, False)
-    contact = pre[-1].copy()
-    height_error = contact[1] - origin[1]
-    contact[1] = origin[1]
-    contact[3:] *= [retention, -restitution, retention]
-    post = _integrate(contact, times[split:] - hit, *parameters[2:4], False)
-    return np.vstack((pre[:-1], post)), height_error
-
-
-def _weighted(rows, pixels, sizes):
-    sized = rows[:, 3] > 0
-    return np.r_[
-        ((pixels - rows[:, 1:3]) / rows[:, 4:5]).ravel(),
-        ((sizes - rows[:, 3]) / rows[:, 5])[sized],
-    ]
-
-
 def _bounds(bracket, ground):
     low = [-45, 0.1, 0, -1, bracket[0]]
     high = [45, 55, 0.06, 1, bracket[1]]
@@ -177,27 +134,31 @@ def _bounds(bracket, ground):
     return low, high
 
 
-def _fit(scene, rows, bracket, ground):
+def _linear_velocity(scene, rows, times, origin, ground):
     # Linear launch seed: the two perspective equations per ray, initially
     # ignoring drag, radial distortion and the small sphere-center correction.
-    times = rows[:, 0]
     rays = (rows[:, 1:3] - scene.principal) / scene.focal
     equations = scene.axes[:2] - rays[:, :, None] * scene.axes[2]
-    base = np.tile(scene.origin - scene.camera, (len(rows), 1))
+    base = np.tile(origin - scene.camera, (len(rows), 1))
     if not ground:
         base[:, 1] -= 0.5 * _GRAVITY * times**2
     lhs = (equations * times[:, None, None]).reshape(-1, 3)
     rhs = -(equations * base[:, None, :]).sum(axis=2).ravel()
-    vx, vy, vz = np.linalg.lstsq(lhs, rhs, rcond=None)[0]
+    return np.linalg.lstsq(lhs, rhs, rcond=None)[0]
+
+
+def _fit(scene, rows, bracket, ground, *, clean=True):
+    times = rows[:, 0]
+    vx, vy, vz = _linear_velocity(scene, rows, times, scene.origin, ground)
     low, high = _bounds(bracket, ground)
     initial = [vx, vz, 0.01, 0, 0]
     if not ground:
         initial.append(vy)
 
     def residual(p):
-        xyz = _states(p, times, scene.origin, ground)[1:, :3]
+        xyz = piecewise(p, times, scene.origin, ground, ())[0][1:, :3]
         pixels, sizes, _ = scene.project(xyz)
-        return _weighted(rows, pixels[4:], sizes)
+        return weighted(rows, pixels[4:], sizes)
 
     fit = least_squares(
         residual,
@@ -208,8 +169,36 @@ def _fit(scene, rows, bracket, ground):
         x_scale="jac",
         max_nfev=50,
     )
-    states = _states(fit.x, times, scene.origin, ground)
-    return _checked_fit(scene, rows, fit, states, ground)
+    states = piecewise(fit.x, times, scene.origin, ground, ())[0]
+    checked = _checked_fit(scene, rows, fit, states, ground)
+    if checked is not None:
+        return _Solution(*checked, rows)
+    if not clean or not fit.success:
+        return None
+    # The robust loss can fit through an isolated false detection. Refit once
+    # without gross outliers only if flanked by good observations, preserving
+    # the center when only its diameter failed. Never repair a new motion tail.
+    n = len(rows)
+    center = np.abs(fit.fun[: 2 * n]).reshape(-1, 2).max(axis=1)
+    size = np.zeros(n)
+    size[rows[:, 3] > 0] = np.abs(fit.fun[2 * n :])
+    worst = np.maximum(center, size)
+    bad = np.flatnonzero(worst > 5)
+    if (
+        not len(bad)
+        or bad[0] == 0
+        or bad[-1] == n - 1
+        or np.any(worst[bad - 1] > 3)
+        or np.any(worst[bad + 1] > 3)
+    ):
+        return None
+    filtered = rows.copy()
+    filtered[size > 5, 3] = 0
+    filtered[size > 5, 4] *= 1.5 / 0.65
+    filtered = filtered[center <= 5]
+    if len(filtered) < _MIN_SAMPLES or np.any(np.diff(filtered[:, 0]) > _MAX_GAP_S):
+        return None
+    return _fit(scene, filtered, bracket, ground, clean=False)
 
 
 def _checked_fit(scene, rows, fit, states, ground):
@@ -220,6 +209,9 @@ def _checked_fit(scene, rows, fit, states, ground):
         not fit.success
         or np.any(fit.active_mask[[0, 1, 3]])
         or fit.active_mask[2] > 0
+        or (not ground and fit.active_mask[5] > 0)
+        or not np.isfinite(states).all()
+        or not np.isfinite(fit.fun).all()
         or np.min(camera[:, 2]) <= scene.radius
         or np.any(
             1 + 3 * scene.k1 * ((camera[:, :2] / camera[:, 2:]) ** 2).sum(axis=1) <= 0
@@ -234,76 +226,220 @@ def _checked_fit(scene, rows, fit, states, ground):
     return fit, states, rmse, ground
 
 
-def _try_bounce(scene, data, bracket, fit, states, axes, shot, calibration, origin_std):
-    """Consider only a resolved ground contact ahead of the goal frame."""
-    split = len(states) - 1
-    if states[-1, 1] < scene.radius:
-        split -= 1
-    post = data[split:]
-    adjacent = data[split - 2 : split + 2]
-    a, b = data[split - 1 : split + 1, 0]
-    if (
-        split < _MIN_SAMPLES
-        or len(post) < _MIN_SAMPLES
-        or post[-1, 0] - b < _MIN_SPAN_S
-        or np.count_nonzero(post[:, 3]) < _MIN_SAMPLES
-        or np.any(np.diff(adjacent[:, 0]) > 0.035)
-        or np.any(np.diff(adjacent[:, 6]) != 1)
-        or not np.any(adjacent[:2, 3])
-        or not np.any(adjacent[2:, 3])
-        or states[split, 4] > -1
-        or states[split, 1] - scene.radius > 0.15
-        or states[split, 2] + axes[split, 2] >= -scene.radius
-    ):
+def _frame_part(scene, position, uncertainty):
+    """Only suggest possible frame contact within a physical ball radius."""
+    x, y, z = position
+    ex, ey, ez = uncertainty
+    half = np.max(scene.corners[:, 0])
+    height = np.max(scene.corners[:, 1])
+    dz = max(0, abs(z) - ez)
+    post = math.hypot(max(0, abs(abs(x) - half) - ex), max(0, y - height - ey), dz)
+    bar = math.hypot(max(0, abs(x) - half - ex), max(0, abs(y - height) - ey), dz)
+    if min(post, bar) <= scene.radius:
+        return "post" if post < bar else "crossbar"
+    return None
+
+
+def _impact_fit(scene, data, bracket, previous, pitch, hit):
+    """Jointly refine all arcs. Impact locations are shared continuously."""
+    ground = previous.ground
+    fit = previous.fit
+    low, high = _bounds(bracket, ground)
+    times = data[:, 0]
+    earliest = max(_MIN_SPAN_S, times[_MIN_SAMPLES - 1])
+    latest = min(times[-1] - _MIN_SPAN_S, times[-_MIN_SAMPLES])
+    # An existing contact must stay on its side of the two impulses' midpoint.
+    if previous.changes:
+        midpoint = (fit.x[-1] + hit) / 2
+        if midpoint <= earliest:
+            return None
+        low += [0.45, 0.2, earliest]
+        high += [1.0, 0.95, midpoint]
+        earliest = midpoint
+    if latest <= earliest:
         return None
-    # Refit both arcs with a shared location, drag and turn. A pitch
-    # bounce may dissipate speed but cannot reverse horizontal direction.
-    low, high = _bounds(bracket, False)
-    low += [0.45, 0.2, a + 2e-6]
-    high += [1.0, 0.95, b - 2e-6]
+    hit = np.clip(hit, earliest, latest)
+    if pitch:
+        low += [0.45, 0.2]
+        high += [1.0, 0.95]
+        seed = [0.8, 0.65]
+    else:
+        # No assumed restitution or material for a frame/net interaction.
+        # Estimate a new velocity, seeding it from measured rays.
+        path, _ = piecewise(
+            fit.x, np.array([hit]), scene.origin, ground, previous.changes
+        )
+        post = data[times > hit]
+        seed = _linear_velocity(scene, post, post[:, 0] - hit, path[-1, :3], ground)
+        if ground:
+            seed = seed[[0, 2]]
+        low += [-55] * len(seed)
+        high += [55] * len(seed)
+    low.append(earliest)
+    high.append(latest)
+    changes = (*previous.changes, Change(len(fit.x), pitch, ground))
+    pitch_ids = [i for i, change in enumerate(changes) if change.pitch]
 
     def residual(p):
-        positions, height = _bounced(p, data[:, 0], scene.origin, split)
-        pixels, sizes, _ = scene.project(positions[1:, :3])
-        return np.r_[_weighted(data, pixels[4:], sizes), height / 0.001]
+        motion, contacts = piecewise(p, times, scene.origin, ground, changes)
+        pixels, sizes, _ = scene.project(motion[1:, :3])
+        errors = weighted(data, pixels[4:], sizes)
+        return np.r_[errors, (contacts[pitch_ids, 1] - scene.radius) / 0.001]
 
     joint = least_squares(
         residual,
-        np.r_[fit.x, 0.8, 0.65, (a + b) / 2],
+        np.clip(np.r_[fit.x, seed, hit], low, high),
         bounds=(low, high),
         loss="soft_l1",
         f_scale=2,
         x_scale="jac",
         max_nfev=50,
     )
-    motion, height = _bounced(joint.x, data[:, 0], scene.origin, split)
-    checked = _checked_fit(scene, data, joint, motion, False)
-    if (
-        np.any(joint.active_mask[6:])
-        or abs(height) > 0.002
-        or motion[split, 4] > -1
-        or motion[split + 1, 4] < 0.6
-        or np.any(motion[:, 5] <= 0)
-        or np.any(
-            np.abs(motion[: split + 1, :3] - states[: split + 1, :3])
-            > axes[: split + 1]
-        )
-        or not checked
-    ):
+    motion, contacts = piecewise(joint.x, times, scene.origin, ground, changes)
+    checked = _checked_fit(scene, data, joint, motion, ground)
+    if not checked or joint.active_mask[changes[0].start :].any():
         return None
-    bounds, speed, _ = _uncertainty(
-        scene, shot, calibration, origin_std, data, joint, motion, False, split
-    )
-    post = motion[split + 1 :]
-    spread = np.linalg.norm(bounds, axis=1)
-    if (
-        np.max(spread) <= 2.0
-        and speed <= 0.15 * np.linalg.norm(motion[0, 3:])
-        and post[0, 2] + bounds[split + 1, 2] < -scene.radius
-        and np.max(post[:, 1] - bounds[split + 1 :, 1]) > scene.radius + 0.03
+    splits = [np.searchsorted(times, joint.x[c.time_index]) for c in changes]
+    for change, contact, split, end in zip(
+        changes, contacts, splits, [*splits[1:], len(data)], strict=True
     ):
-        return joint, motion, checked[2], bounds, spread, speed
-    return None
+        adjacent = data[split - 2 : split + 2]
+        outbound = motion[split + 1]
+        if (
+            split < _MIN_SAMPLES
+            or end - split < _MIN_SAMPLES
+            or np.count_nonzero(data[split:end, 3]) < _MIN_SAMPLES
+            or times[end - 1] - times[split] < _MIN_SPAN_S - 1e-9
+            or np.any(np.diff(adjacent[:, 0]) > 0.035)
+            or np.any(np.diff(adjacent[:, 6]) != 1)
+            or not np.any(adjacent[:2, 3])
+            or not np.any(adjacent[2:, 3])
+            or np.any(motion[: split + 1, 5] <= 0)
+            or np.linalg.norm(outbound[3:]) > np.linalg.norm(contact[3:])
+        ):
+            return None
+        if change.pitch and (
+            abs(contact[1] - scene.radius) > 0.002
+            or contact[4] > -1
+            or outbound[4] < 0.6
+            or np.any(motion[split + 1 : end + 1, 5] <= 0)
+        ):
+            return None
+    return _Solution(joint, motion, checked[2], ground, data, changes), contacts, splits
+
+
+def _try_impact(scene, data, bracket, previous, shot, calibration, origin_std):
+    """Separate a pitch bounce, frame deflection or supported depth reversal."""
+    states = previous.states
+    count = len(previous.rows)
+    if len(data) < 2 * _MIN_SAMPLES or data[-1, 0] < 2 * _MIN_SPAN_S:
+        return None
+    end = states[-1]
+    axes = previous.bounds.axes
+    ground = previous.ground
+    fit = previous.fit
+    pitch = (
+        not ground
+        and end[4] < -1
+        and end[1] - scene.radius < 0.15
+        and end[2] + axes[-1, 2] < -scene.radius
+    )
+    extras = 3 if pitch or ground else 4
+    penalty = extras * math.log(len(fit.fun))
+    # For a competing fit over the very same data, use the Schwarz penalty
+    # for the extra parameters to avoid inventing unnecessary interactions.
+    if count == len(data) and 2 * fit.cost <= penalty:
+        return None
+    if pitch:
+        hit = data[count - 1, 0] + (scene.radius - end[1]) / end[4]
+    else:
+        if end[5] <= 0 or end[2] + axes[-1, 2] + scene.radius < 0:
+            return None
+        if count == len(data) or data[-1, 0] - data[count - 1, 0] < _MIN_SPAN_S:
+            hit = data[count - 1, 0] - end[2] / end[5]
+        else:
+            hit = (data[count - 1, 0] + data[count, 0]) / 2
+    if previous.changes and hit - previous.fit.x[-1] < _MIN_SPAN_S:
+        return None
+
+    def attempt(n):
+        return _impact_fit(scene, data[:n], bracket, previous, pitch, hit)
+
+    candidate = attempt(len(data))
+    if candidate is None and pitch and count < len(data):
+        # A second impact can invalidate only the tail. Keep the longest
+        # supported continuation after a resolved pitch contact.
+        first_post = np.searchsorted(data[:, 0], hit)
+        left = max(
+            first_post + _MIN_SAMPLES,
+            np.searchsorted(data[:, 0], hit + _MIN_SPAN_S) + 1,
+        )
+        right = len(data) - 1
+        while left <= right:
+            mid = (left + right) // 2
+            trial = attempt(mid)
+            if trial:
+                candidate = trial
+                left = mid + 1
+            else:
+                right = mid - 1
+    if candidate is None:
+        return None
+    solution, contacts, splits = candidate
+    if count == len(data) and 2 * (fit.cost - solution.fit.cost) <= penalty:
+        return None
+    # If the single arc absorbed part of a rebound, its launch can be biased
+    # even when the outbound direction remains uncertain. Preserve a separately
+    # supported prefix ending before the observed change.
+    fallback = None
+    if not previous.changes and not pitch and splits[0] < count:
+        inbound = _fit(scene, data[: splits[0]], bracket, ground, clean=False)
+        if inbound and inbound.validate(scene, shot, calibration, origin_std):
+            fallback = inbound
+    if not solution.validate(scene, shot, calibration, origin_std):
+        return fallback
+    bounds = solution.bounds
+    for i, (change, incoming, split) in enumerate(
+        zip(solution.changes, contacts, splits, strict=True)
+    ):
+        pos = solution.states[split + 1 :]
+        errors = bounds.hit_bounds[i]
+        if change.pitch:
+            if (
+                pos[0, 2] + bounds.axes[split + 1, 2] >= -scene.radius
+                or np.max(pos[:, 1] - bounds.axes[split + 1 :, 1])
+                <= scene.radius + 0.03
+            ):
+                return fallback
+            kind = "ground_bounce"
+        else:
+            kind = _frame_part(scene, incoming[:3], errors)
+            if not kind:
+                # Direction is observable, the material that caused a
+                # rebound (e.g. net versus another surface) is not.
+                if incoming[2] - errors[2] <= scene.radius:
+                    return fallback
+                kind = "rebound" if pos[0, 5] < 0 else "deflection"
+            if (
+                np.linalg.norm(pos[0, 3:] - incoming[3:]) <= 2 * bounds.impulse_std
+                or abs(pos[0, 5]) <= 2 * bounds.outbound_z_std
+            ):
+                return fallback
+        impact = FlightSample(
+            timestamp_s=shot.contact_s + solution.fit.x[change.time_index],
+            position_m=incoming[:3],
+            velocity_mps=incoming[3:],
+            axis_uncertainty_m=errors,
+            uncertainty_m=np.linalg.norm(errors),
+        )
+        solution.interactions.append(Interaction(kind=kind, sample=impact))
+    common = min(count, splits[-1]) + 1
+    if np.any(
+        np.abs(solution.states[:common, :3] - states[:common, :3])
+        > axes[:common] + bounds.axes[:common]
+    ):
+        return fallback
+    return solution
 
 
 def _segment(scene, data, bracket):
@@ -315,7 +451,7 @@ def _segment(scene, data, bracket):
         fit = _fit(scene, rows, bracket, False)
         if fit is None:
             fit = _fit(scene, rows, bracket, True)
-        return fit
+        return (fit, n) if fit else None
 
     if minimum > len(data):
         return None
@@ -337,145 +473,6 @@ def _segment(scene, data, bracket):
     return best
 
 
-def _jacobian(function, point):
-    base = function(point)
-    return np.stack(
-        [(function(point + step) - base) / 1e-6 for step in 1e-6 * np.eye(len(point))],
-        axis=-1,
-    )
-
-
-def _inverse(jac):
-    u, s, vt = np.linalg.svd(jac, full_matrices=False)
-    if s[-1] <= s[0] * 1e-9:
-        raise np.linalg.LinAlgError
-    return (vt.T / s) @ u.T
-
-
-def _sample_paths(shot, times, parameters, states, ground, noise, camera_noise, split):
-    """Check the linear bounds with nonlinear paths from local Gaussian draws."""
-    # The same camera error perturbs both launch and metric origin. Compress
-    # the full joint noise map before sampling, preserving those correlations.
-    joint = np.zeros((len(parameters) + 2, noise.shape[1]))
-    joint[:-2] = noise
-    joint[-2:, : camera_noise.shape[1]] = camera_noise[8:]
-    factor = np.linalg.cholesky(joint @ joint.T)
-    rng = np.random.default_rng(913)
-    draws = factor @ rng.standard_normal((len(joint), 1024))
-    draws[:-2] += parameters[:, None]
-    vx, vz, drag, turn, offset = draws[:5]
-    valid = (
-        (np.abs(vx) < 45)
-        & (vz > 0.1)
-        & (vz < 55)
-        & (drag >= 0)
-        & (drag < 0.06)
-        & (np.abs(turn) < 1)
-        & (offset >= shot.last_rest_s - shot.contact_s)
-        & (offset < shot.first_motion_s - shot.contact_s)
-    )
-    if not ground:
-        valid &= (draws[5] > 0) & (draws[5] < 40)
-    if split:
-        retention, restitution, hit = draws[6:9]
-        valid &= (
-            (retention > 0.45)
-            & (retention < 1)
-            & (restitution > 0.2)
-            & (restitution < 0.95)
-            & (hit > times[split - 1])
-            & (hit < times[split])
-        )
-    paths = draws[:, valid][:, :128]
-    if paths.shape[1] < 32:
-        raise ValueError("Too few feasible launch perturbations")
-    vx, vz, drag, turn, offset = paths[:5]
-    initial = np.tile(states[0, :, None], (1, paths.shape[1]))
-    initial[[0, 2]] += paths[-2:]
-    initial[3], initial[5] = vx, vz
-    if not ground:
-        initial[4] = paths[5]
-    # Scale integration time per draw up to the first measured timestamp.
-    # All paths then share the actual observation times, including short gaps.
-    first = _integrate(initial, [1.0], drag, turn, ground, times[0] - offset)[0]
-    motion = _integrate(first, times[:split] - times[0], drag, turn, ground)
-    if split:
-        retention, restitution, hit = paths[6:9]
-        contact = _integrate(
-            motion[-1], [1.0], drag, turn, False, hit - times[split - 1]
-        )[0]
-        contact[1] = initial[1]
-        contact[3:] *= np.array([retention, -restitution, retention])
-        first_post = _integrate(contact, [1.0], drag, turn, False, times[split] - hit)[
-            0
-        ]
-        post = _integrate(first_post, times[split:] - times[split], drag, turn, False)
-        motion = np.vstack((motion, post))
-    positions = np.vstack((initial[None, :3], motion[:, :3]))
-    return np.quantile(np.abs(positions - states[:, :3, None]), 0.95, axis=2)
-
-
-def _uncertainty(
-    scene, shot, calibration, origin_std, rows, fit, states, ground, split=None
-):
-    """Propagate shared calibration errors separately from frame-level noise."""
-    pose = calibration.solution.pose
-    corner_std = math.hypot(
-        0.8, calibration.corner_jitter_px or 0, pose.reprojection_rmse_px
-    )
-    size = shot.setup.diameter_px if shot.setup else None
-
-    def perturb(delta):
-        pixels, sizes, _ = scene.project(states[:, :3], delta)
-        # Goal corners and setup constrain a common camera and origin. Include
-        # weak focal and lens priors consistent with stationary calibration.
-        calibration_terms = np.r_[
-            pixels[:4].ravel() / corner_std,
-            pixels[4] / (0.65 if size else 1.5),
-            sizes[0] / max(0.6, 0.025 * size) if size else [],
-            delta[6] / 0.06,
-            delta[7] / 0.04,
-            delta[8:] / origin_std if origin_std else [],
-        ]
-        # The ground-height constraint is independent of camera parameters.
-        return np.r_[
-            calibration_terms,
-            _weighted(rows, pixels[5:], sizes[1:]),
-            [0] if split else [],
-        ]
-
-    camera_jac = _jacobian(perturb, np.zeros(10))
-    calibration_jac, measurement_jac = np.split(camera_jac, [-len(fit.fun)])
-    camera_noise = _inverse(calibration_jac)
-    # Implicit differentiation of least squares. The fit responds to camera
-    # perturbations as well as to independent errors in each measurement.
-    reduced = fit.fun @ fit.fun / (len(fit.fun) - len(fit.x))
-    local = _inverse(fit.jac)
-    # Match SciPy's soft-L1 Jacobian scaling for the camera perturbations.
-    measurement_jac *= (1 + (fit.fun[:, None] / 2) ** 2) ** -0.75
-    noise = np.hstack(
-        (-local @ measurement_jac @ camera_noise, local * math.sqrt(max(1, reduced)))
-    )
-
-    def predict(p):
-        if split:
-            return _bounced(p, rows[:, 0], scene.origin, split)[0]
-        return _states(p, rows[:, 0], scene.origin, ground)
-
-    state_jac = _jacobian(predict, fit.x)
-    sensitivity = state_jac @ noise
-    sensitivity[:, 0, : camera_noise.shape[1]] += camera_noise[8]
-    sensitivity[:, 2, : camera_noise.shape[1]] += camera_noise[9]
-    # Keep the local two-sigma scale as a floor for the simulated bounds.
-    radius = 2 * np.linalg.norm(sensitivity[:, :3], axis=2)
-    sampled = _sample_paths(
-        shot, rows[:, 0], fit.x, states, ground, noise, camera_noise, split
-    )
-    speed_std = np.linalg.norm(sensitivity[0, 3:])
-    turn_std = np.linalg.norm(noise[3])
-    return np.maximum(radius, sampled), speed_std, turn_std
-
-
 def reconstruct(
     shot: ShotEvent,
     calibration: CalibrationReport,
@@ -484,6 +481,7 @@ def reconstruct(
     ball_diameter_m: float = BALL_DIAMETER_M,
     radial_k1: float = 0.0,
     origin_std_m: float = 0.0,
+    joint: JointCalibration | None = None,
 ) -> Trajectory:
     """Fit from a ground origin. The first sample refines the contact bracket."""
     if not math.isfinite(ball_diameter_m) or ball_diameter_m <= 0:
@@ -505,7 +503,7 @@ def reconstruct(
         return unavailable("missing_calibration")
     radius = ball_diameter_m / 2
     k = np.asarray(intrinsics.matrix)
-    scene = _Scene(
+    scene = Scene(
         np.array([origin_m[0], radius, origin_m[2]]),
         radius,
         goal_points(calibration.goal_width_m, calibration.goal_height_m),
@@ -516,7 +514,20 @@ def reconstruct(
         radial_k1,
     )
     if (
-        not np.isfinite([*origin_m, *k.ravel(), radial_k1]).all()
+        not np.isfinite(
+            [
+                *origin_m,
+                *k.ravel(),
+                radial_k1,
+                *scene.camera,
+                *scene.axes.ravel(),
+                pose.reprojection_rmse_px,
+            ]
+        ).all()
+        or not np.allclose(scene.axes @ scene.axes.T, np.eye(3))
+        or np.linalg.det(scene.axes) >= 0
+        or scene.camera[1] <= 0
+        or scene.camera[2] >= 0
         or np.min(scene.focal) <= 0
         or origin_m[2] >= 0
         or (scene.axes @ (scene.origin - scene.camera))[2] <= radius
@@ -537,58 +548,69 @@ def reconstruct(
     # Leave room for finite differences at the latest possible contact.
     bracket = bracket[0], min(bracket[1], data[0, 0] - 2e-6)
     try:
+        scene.camera_noise = joint_noise(joint, origin_m)
         segment = _segment(scene, data, bracket)
         if not segment:
             return unavailable("inconsistent_motion")
-        fit, states, rmse, ground = segment
-        rows = data[: len(states) - 1]
-        axes, speed_std, turn_std = _uncertainty(
-            scene, shot, calibration, origin_std_m, rows, fit, states, ground
-        )
-        uncertainty = np.linalg.norm(axes, axis=1)
-    except (ValueError, np.linalg.LinAlgError, FloatingPointError):
+        solution, stop = segment
+        data = np.vstack((solution.rows, data[stop:]))
+        if not solution.validate(scene, shot, calibration, origin_std_m):
+            return unavailable("high_uncertainty")
+    except (ValueError, np.linalg.LinAlgError, ArithmeticError):
         return unavailable("ill_conditioned")
-    if (
-        not np.isfinite(uncertainty).all()
-        or np.max(uncertainty) > 2.0
-        or speed_std > 0.15 * np.linalg.norm(states[0, 3:])
-    ):
-        return unavailable("high_uncertainty")
-    bounce_s = None
-    if not ground and len(data) - len(rows) >= _MIN_SAMPLES:
+    # A second impulse is admissible only after an independently supported
+    # pitch bounce, never after a goal-area reversal or unsupported tail.
+    for _ in range(2):
         try:
-            candidate = _try_bounce(
-                scene, data, bracket, fit, states, axes, shot, calibration, origin_std_m
+            trial = _try_impact(
+                scene, data, bracket, solution, shot, calibration, origin_std_m
             )
-            if candidate:
-                fit, states, rmse, axes, uncertainty, speed_std = candidate
-                rows = data
-                bounce_s = shot.contact_s + fit.x[8]
-        except (ValueError, np.linalg.LinAlgError, FloatingPointError):
-            pass  # Keep the already supported inbound flight.
+        except (ValueError, np.linalg.LinAlgError, ArithmeticError):
+            break
+        if not trial:
+            break
+        solution = trial
+        if (
+            not solution.changes
+            or not solution.changes[-1].pitch
+            or len(solution.rows) == len(data)
+        ):
+            break
+    fit, rows, bounds = solution.fit, solution.rows, solution.bounds
+    bounce_s = next(
+        (
+            i.sample.timestamp_s
+            for i in solution.interactions
+            if i.kind == "ground_bounce"
+        ),
+        None,
+    )
     end = "last_observation" if len(data) == len(shot.observations) else "gap"
     turn = fit.x[3]
     times = shot.contact_s + np.r_[fit.x[4], rows[:, 0]]
     return Trajectory(
         status="estimated",
-        model="ground" if ground else "airborne",
+        model="ground" if solution.ground else "airborne",
         end_reason="impact" if len(rows) < len(data) else end,
         samples=[
             FlightSample(
                 timestamp_s=t,
                 position_m=s[:3],
                 velocity_mps=s[3:],
-                uncertainty_m=u,
+                uncertainty_m=np.linalg.norm(a),
                 axis_uncertainty_m=a,
             )
-            for t, s, u, a in zip(times, states, uncertainty, axes, strict=True)
+            for t, s, a in zip(times, solution.states, bounds.axes, strict=True)
         ],
-        reprojection_rmse_px=rmse,
+        reprojection_rmse_px=solution.rmse,
         diameter_count=np.count_nonzero(rows[:, 3]),
-        speed_std_mps=speed_std,
+        speed_std_mps=bounds.speed_std,
+        contact_uncertainty_s=bounds.contact_error,
+        crossing_uncertainty_m=bounds.plane_bounds,
         drag_per_m=fit.x[2],
         bounce_s=bounce_s,
+        interactions=solution.interactions,
         lateral_acceleration_mps2=turn * np.hypot(*fit.x[:2])
-        if bounce_s is None and abs(turn) > 2 * turn_std
+        if bounce_s is None and abs(turn) > 2 * bounds.turn_std
         else None,
     )

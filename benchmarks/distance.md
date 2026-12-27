@@ -10,7 +10,7 @@ The [IFAB field specification](https://www.theifab.com/laws/latest/the-field-of-
 
 | Image | Camera evidence | Manual corners and ball | Default detector results |
 |---|---|---|---|
-| [FC Osaka vs Tegevajaro Miyazaki](https://commons.wikimedia.org/wiki/File:Penalty_Kick_of_Daigo_Furukawa%28FC_Osaka%291.jpg) | 18.4 mm EXIF × [GE X5 conversion ratio](https://www.easymanua.ls/ge/power-pro-series-x5/manual?p=2), about 101 mm equivalent | 11.00 m, within 0.01 m of nominal | Wrong opening rejected, ball found. Manual opening and detected ball gave 10.97 m |
+| [FC Osaka vs Tegevajaro Miyazaki](https://commons.wikimedia.org/wiki/File:Penalty_Kick_of_Daigo_Furukawa%28FC_Osaka%291.jpg) | 18.4 mm EXIF × [GE X5 conversion ratio](https://www.easymanua.ls/ge/power-pro-series-x5/manual?p=2), about 101 mm equivalent | 11.00 m, within 0.01 m of nominal | 10.95 m automatic. Manual opening and detected ball gave 10.97 m |
 | [Chicago Fire vs Club América](https://commons.wikimedia.org/wiki/File:Chicago_Fire_v._Club_Am%C3%A9rica_2013_29.jpg) | 105 mm equivalent EXIF, edited image | 11.32 m, +0.32 m | Wrong opening rejected, ball found. Manual opening and detected ball gave 11.31 m |
 | [Ivory Coast vs Serbia and Montenegro](https://commons.wikimedia.org/wiki/File:Ivory_Coast_penalty.jpg) | 57 mm EXIF at the [FinePix S5500 telephoto endpoint](https://manualzz.com/doc/33789277/fujifilm-finepix-s5100--s5500-digital-camera-service-manual), 370 mm equivalent | 11.48 m, +0.48 m | Goal missed, ball found. With the manual opening and detected ball, 11.49 m |
 | [Netherlands vs Finland](https://commons.wikimedia.org/wiki/File:Penalty_Ned-Fin_20251012.jpg) | 25 mm equivalent EXIF | Withheld for high reprojection error | Goal and ball missed |
@@ -18,13 +18,13 @@ The [IFAB field specification](https://www.theifab.com/laws/latest/the-field-of-
 
 With reviewed corners and ball centers, three of five images yielded distances. Their mean absolute difference from 11 m was 0.27 m. Lateral offsets from the goal center were −0.70 m, +0.63 m and +0.22 m respectively. A near-perfect distance can mask a substantial position error.
 
-The detector pass uses native LSD and YOLO11n at 640 with a 0.25 confidence threshold. The reviewed corners isolate geometry from detection. Still frames bypass the video stability checks. None of these photos produced an automatic distance. The samples include goalkeepers, spectators, long lenses and a target sheet, all outside or more challenging than the intended empty-goal setup.
+The detector pass uses native LSD and YOLO11n at 640 with a 0.25 confidence threshold. The reviewed corners isolate geometry from detection. Still frames bypass the video stability checks. Automatic coverage rose from 0/5 at `26c869f` to 1/5, with 0.05 m absolute difference from nominal on that one photo. The samples include goalkeepers, spectators, long lenses and a target sheet, all outside or more challenging than the intended empty-goal setup.
 
 On the Ivory Coast image, 200 independent perturbations of up to one pixel per corner coordinate (uniform, seed 42) all passed pose checks. Estimated distance spanned **10.83–12.37 m** between the fifth and 95th percentiles. This describes sensitivity to the chosen perturbations. It is not a confidence interval.
 
 ### Diagnostic for missing or inconsistent focal metadata
 
-For rejected manually labeled views only, the benchmark tries equivalent focal lengths from 10 through 600 mm at 1 mm intervals and selects the accepted pose with the smallest goal-corner RMS error. This exploratory fit never uses the ball position and is disabled in the actual workflow.
+For rejected manually labeled views only, the benchmark tries equivalent focal lengths from 10 through 600 mm at 1 mm intervals and selects the accepted pose with the smallest goal-corner RMS error. This diagnostic grid search never uses the ball position. The video workflow instead checks whether the opening or joint fit constrains a free focal length.
 
 - Netherlands vs Finland gave 11.19 m at 57 mm equivalent with 0.24 px RMS error. Its lateral offset was still 1.05 m from center.
 - The controlled 11 m setup gave **31.75 m** at 281 mm equivalent despite just 1.02 px RMS error. Its inferred camera position was over 100 m from the goal, incompatible with the published setup. A single near-frontal rectangle can fit well while depth is badly wrong.
@@ -64,6 +64,14 @@ Use the local front-view `debug/football.jpg` texture, the 960 ONNX model and un
   --size 960 --model debug/yolo11n-960.onnx --debug debug/projected-run
 .venv/bin/python benchmarks/evaluate_session.py debug/projected-run/distance.json debug/projected.json
 ```
+
+The perturbation check reuses the measurements from this control.
+
+```sh
+.venv/bin/python benchmarks/evaluate_calibration.py debug/projected-run/distance.json debug/projected.json
+```
+
+The control retained 4/4 placements at 0.016 m MAE. When one diameter was corrupted in turn, the fit recovered 12/16 placements at 0.031 m MAE, up from 0/16 at `26c869f`. Halving or increasing focal metadata by 50% now yields 0/4 for each case. Previously the two fits returned all four at 5.91 and 6.33 m MAE. The same uncertainty check also sacrifices the one-pixel jitter case, previously 4/4 at 0.499 m MAE, now 0/4. Incorrect equipment remains a source of bias. Perturbing the goal dimensions by 2.5% gave about 0.58 m MAE and changing ball diameter by 2.5% gave about 0.23 m, each with full coverage. The cached 27-camera sweep retained 85/108 at 0.113 m MAE.
 
 The control uses noise seed 42, the original ball orientation, a 1100 px focal length and camera position (6, 2, −23) m. The same corrected MOV went through both estimators. Signed errors use estimate minus reference.
 

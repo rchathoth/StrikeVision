@@ -20,7 +20,7 @@ Use a fixed camera with one shooter, a stationary ball and the entire empty targ
 .venv/bin/strikevision analyze session.mov --debug debug/analysis
 ```
 
-The command prints a versioned JSON report. The debug directory also contains `analysis.json`, a silent annotated `review.mp4`, `diagnostics.png`, calibration diagnostics under `camera/`, the raw `track.jsonl` and unfiltered `shots.json`. Omit `--debug` for JSON only. To rerun analysis without video inference, use the same recording's track and camera report.
+Analysis writes version 1.1 JSON. The `AnalysisReport` model can also read version 1.0 reports. The debug directory also contains `analysis.json`, a silent annotated `review.mp4`, `diagnostics.png`, calibration diagnostics under `camera/`, the raw `track.jsonl` and unfiltered `shots.json`. Omit `--debug` for JSON only. To rerun analysis without video inference, use the same recording's track and camera report.
 
 ```sh
 .venv/bin/strikevision analyze debug/analysis/track.jsonl --calibration debug/analysis/camera/calibration.json
@@ -29,7 +29,10 @@ The command prints a versioned JSON report. The debug directory also contains `a
 - `shots` contains estimates, source timing, contact bounds, measured segment limits, trajectory samples and reasons for unavailable results. Indices are zero-based. Distances use metres, times use seconds and speeds use metres per second. `speed_interval_s` shows the interval used for average speed. An incomplete path can yield a speed without a known outcome.
 - `summary` includes counts, conversion, coverage, speeds, distances, flight times, curvature, placement and origin heatmaps, foot comparisons, consistency and conversion by speed and distance. Check each valid count. An unknown outcome contributes to the shot count and reduces coverage.
 - `calibration` preserves the original goal solution. By default `joint` also tries refinement from distinct setups. Use `--no-joint` for the goal-only solution. The defaults are a 7.32 × 2.44 m opening and 0.22 m ball. Set `--goal-width-m`, `--goal-height-m` and `--ball-diameter-m` for other equipment. A saved calibration supplies its own goal dimensions.
+- Normal playback is assumed. For a **uniform** retime, supply capture seconds per playback second. A 120 FPS recording exported at 30 FPS with every frame retained uses `--capture-time-scale 0.25`. The same option works on `inspect`, `track-ball`, `segment-shots` and `analyze`. Saved tracks and landmarks retain the source clock. Supply the same scale when replaying them. Shot times and trajectory samples use the scaled clock.
+- When the original clock is unknown or the speed varies within an export, pass `--slow-motion` to `analyze` or `inspect`. Launch detection then uses playback time and may miss events. Playback FPS alone cannot distinguish a retimed export from a normal recording.
 - Below 30 fps or with `--slow-motion`, keep the segment for review and withhold the gated shot metrics. Peak speed and curvature require at least 60 fps. RPM and spin axis stay unavailable pending independent validation.
+- Inspect `timing_status`, `frame_issues` and `warnings` before interpreting coverage. Shots report measured counts, contact brackets, available distance uncertainty or pixel sensitivity, and placement and flight-time error bounds. These are provisional model estimates. Advanced metric denominators count eligible shots at 60 FPS or above. Conversion coverage always uses all retained shots.
 - Without usable calibration the engine can still identify shots and assess foot evidence. A saved track alone carries no camera geometry. Match all sidecar files to the same frames, orientation and clock. Matching dimensions cannot verify recording identity.
 
 ### Optional kicking foot and retrieval checks
@@ -51,11 +54,11 @@ For a reproducible run without a recording or model weights, see [synthetic sess
 ## Reading the inspection report
 
 - Top-level dimensions refer to decoded pixels before display rotation. The Python iterator `strikevision.ingestion.video.read_frames(path)` yields RGB arrays and exact timestamp fractions in seconds. Call it again for another pass. Right-angle rotation is supported. Mirrored display transforms are untested.
-- Effective FPS uses the elapsed time between the first and last decoded frames. The 30 and 60 FPS checks are strict averages. A possible gap means an interval exceeded 1.5 nominal frames. Variable-rate recordings may trigger this warning.
+- Effective FPS uses the elapsed time between the first and last decoded frames. The 30 and 60 FPS checks are strict averages. The decoder compares each interval against nearby timestamps. It distinguishes recurring variable cadence from isolated long intervals flagged as `possible_gap`. `effective_fps` describes playback and `effective_capture_fps` uses the supplied scale when known.
 - Normal playback speed is assumed. Add `--slow-motion` for retimed exports. Capture FPS checks then return null because playback timestamps cannot establish physical timing.
 - Inspection keeps raw tags in `camera`. For iPhone recordings, `physical_focal_length_mm` comes from the lens model and `focal_length_35mm_equivalent_mm` comes from the QuickTime equivalent focal length tag. Each field is null if its value is missing or invalid.
 - Report version 1.2 adds `intrinsics`. When `status` is `estimated`, its width, height and 3 × 3 camera matrix use upright pixels, matching goal and ball detections. When `status` is `unavailable`, the matrix is null and `reason` explains why.
-- Corrupt frames are flagged when reported by the decoder. Fatal decode errors exit with code 1. Successful inspection can still report unsuitable footage.
+- Corrupt frames are flagged. An undecodable packet marks a boundary at the next decoded frame or the last frame of a truncated stream. Unsupported rotation, an empty stream or an unrecoverable decoding error can still stop inspection. Inspection requires fixed geometry. Analysis splits on geometry changes and disables the shared calibration and video overlay for mixed geometry. Successful inspection can still report unsuitable footage.
 - Tests use synthetic recordings. Field validation remains open. See the [product spec](docs/product.md) and [codebase architecture](docs/architecture.md).
 
 ## Initial camera intrinsics
@@ -113,6 +116,8 @@ Use a fixed view from the field with the entire opening visible. This combines t
 - `ambiguous` returns two competing poses in `solution.alternatives` and leaves `solution.pose` null. This can happen when looking almost straight at the goal.
 - `unavailable` leaves the pose null. Check `solution.reason`, `goal_status` and `intrinsics` for missing inputs or rejected geometry.
 
+When metadata is missing or the pose fails physical checks, `calibrate` can recover focal length from an oblique opening with adequate perspective. Check `intrinsics.method` for `goal_geometry`. Weak perspective can leave focal length unresolved. The joint solver can then use additional stationary placements. During video analysis, local samples check for camera changes during each shot. A shot spanning incompatible views loses its physical estimates. Saved tracks alone cannot recheck the view.
+
 The debug directory includes `calibration.json` and the goal detection artifacts. Check the opening in `consensus.png` when present. A low `reprojection_rmse_px` means the pose fits the four observed corners. Incorrect goal dimensions, focal length, lens distortion or a false detection can still bias the result. Field accuracy remains unverified.
 
 ## Measure shooting distance
@@ -141,9 +146,9 @@ The [penalty photo benchmark](benchmarks/distance.md) separates geometry checks 
 Use one fixed view and the same ball across the file. Leave the ball still for at least a second at each distinct position. Vary depth and lateral position. A single placement works when the video has a usable focal tag, a consistent goal opening and a repeatable ball silhouette. If the ball is tiny, try `--tile-size 720` to retry missed frames in overlapping native crops. This adds inference time. Lowering `--confidence` also increases the risk of false detections.
 
 - `calibration` and `calibration.json` retain the goal-only estimate. The optional `joint` result lives in `distance.json`. Its pose, focal matrix and first radial distortion coefficient describe one camera for the whole recording.
-- `joint.observations` lists distinct stable windows. Each accepted diameter comes from a majority of consistent ellipse or circle fits. The solver estimates each ball's ground position alongside camera pose. `joint.shots` follows observation order on a successful fit. These are placements, with no kick detection.
+- `joint.observations` lists distinct stable windows. Each accepted diameter comes from a majority of consistent ellipse or circle fits. The solver estimates each ball's ground position alongside camera pose. `joint.shots` follows observation order on a successful fit. If a single conflicting placement can be isolated, `joint.rejected_observations` lists its zero-based index and its distance stays unavailable. These are placements, with no kick detection.
 - `shot` gives the first result. If no reliable diameter exists, it falls back to the original goal-only ray when possible and `joint.reason` explains why. A contradictory fit or excessive uncertainty withholds the affected result. Check status before using distances.
-- `distance_std_m` estimates local uncertainty including pose and lens parameters. `joint.confidence` is a provisional 0–1 score based on the largest distance uncertainty and fit residuals. It has no calibrated probability interpretation. The estimate assumes correct equipment dimensions, a flat pitch and a fixed view. The model cannot correct moving stabilization crops, zoom or lens changes.
+- `distance_std_m` estimates local uncertainty including pose, lens parameters and a shared diameter perturbation. `joint.confidence` is a provisional 0–1 score based on the largest distance uncertainty and fit residuals. It has no calibrated probability interpretation. The estimate assumes correct equipment dimensions, a flat pitch and a fixed view. The model cannot correct moving stabilization crops, zoom or lens changes.
 
 Across [seven synthetic runs](benchmarks/distance.md#projected-sphere-benchmark) with the same camera and four placements, the joint fit averaged 3.5 cm short with 3.8 cm mean absolute error. These runs used crop retries and a reduced detection threshold. They do not establish field accuracy. [Measured recording protocol](benchmarks/distance.md#measured-iphone-recordings) describes how to score independent footage.
 
@@ -174,7 +179,7 @@ echo '7d8fd1717d9d5bbab6986cd134afb620649c7a394303d55b1e09fc00804cc5c1  debug/yo
 
 Both commands accept `--model` for a compatible raw COCO export and `--confidence` for the score threshold (default 0.25). The sports ball class includes other sports. Small or blurred balls may be missed. No tracking or shot selection runs here.
 
-Video emits one JSON object per decoded frame with source time in seconds, flags, upright dimensions and zero or more candidates. Corrupt frames skip inference. Each candidate has an orange bounding box, a red center and, when supported, a green circle showing the measured diameter in the optional debug PNG. For an ellipse, this is the diameter of a circle with the same area. A null `diameter_px` means the center comes from the box. Check `measurement` for the reason. Video debug saves a full-resolution PNG for every frame with candidates, so use short clips for review.
+Video emits one JSON object per decoded frame with source time in seconds, flags, upright dimensions and zero or more candidates. Corrupt frames skip inference. Each candidate has an orange bounding box, a red center and, when supported, a green circle showing the measured diameter in the optional debug PNG. For an ellipse, this is the diameter of a circle with the same area. A null `diameter_px` can accompany a usable box or fitted center. Only accepted circle and ellipse sizes constrain physical depth. Check `measurement` for the reason. Video debug saves a full-resolution PNG for every frame with candidates, so use short clips for review.
 
 ## Free-kick resolution benchmark
 
@@ -206,7 +211,7 @@ uv run --with onnx==1.17.0 python -c 'from pathlib import Path; from benchmarks.
 .venv/bin/strikevision track-ball session.mov > debug/track.jsonl
 ```
 
-Pass `--no-crops` to disable local retries. To use the original model, supply both `--size 640` and `--model debug/yolo11n.onnx`. Each JSON line includes the source index, timing, flags, track ID, crop attempt and a point. Three consecutive full-frame matches confirm a new track. The first two frames are buffered and released in order. Weak starts can be lost. The tracker follows only one hypothesis at a time.
+Pass `--no-crops` to disable local retries. To use the original model, supply both `--size 640` and `--model debug/yolo11n.onnx`. Each JSON line includes the source index, timing, flags, track ID, crop attempt and a point. Three consecutive detections confirm a new track. For small balls, `--tile-size 720` on video input to `track-ball`, `segment-shots` or `analyze` retries full-frame misses in overlapping native tiles before confirmation. These detections use source coordinates and carry `crop` provenance. This can be expensive in empty scenes. The first two frames are buffered and released in order. Weak starts can be lost. The tracker follows only one hypothesis at a time.
 
 A constant-acceleration Kalman filter uses elapsed seconds, position and apparent size to associate candidates. A confirmed track can retry a missing or elongated proposal on a smaller window at 0.10 confidence. Only `full` and `crop` points carry a YOLO observation. The tracker emits `missing` when it has no usable position. Predictions expire after 140 ms without an observation and can drift rapidly, especially near collisions. Missing or non-increasing timestamps break the track.
 
@@ -241,7 +246,7 @@ Run the tracker and segmenter together, or reuse the JSONL from `track-ball` to 
 .venv/bin/strikevision segment-shots debug/track.jsonl > debug/shots.json
 ```
 
-The version 1.0 report contains `frame_count` and an ordered `shots` list. An empty list means no kick met the evidence thresholds. Frame indices are zero-based and inclusive. Times are source timestamps in seconds.
+The version 1.0 report contains `frame_count` and an ordered `shots` list. An empty list means no kick met the evidence thresholds. Frame indices are zero-based and inclusive. Times are in source seconds multiplied by the supplied capture scale, defaulting to one.
 
 - `setup` describes the stable window before launch. `origin_px` is its median ball center in upright image pixels. Repeat kicks from the same location count separately.
 - `contact_s` is the midpoint between `last_rest_s` and `first_motion_s`. Check the interval width for gaps around contact. `confirmed_frame` is the later frame that supplied enough evidence to accept the launch.

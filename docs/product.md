@@ -352,16 +352,16 @@ See the [codebase architecture](architecture.md) for the implemented modules and
 
 | Component | Status | Key decisions remaining |
 |---|---|---|
-| 1. Video ingestion | Implemented with synthetic tests | Real-device validation, supported formats and orientation/timebase edge cases |
-| 2. Goal detection | Classical baseline implemented | Candidate geometry and ranking, corner refinement, frame sampling/aggregation, confidence/failure criteria, evaluation data |
-| 3. Ball detection | YOLO11n and circle fit implemented, field validation pending | YOLO variant and fine-tuning data if needed, center/radius estimation, blur/occlusion, detection confidence |
-| 4. Player detection and pose | Optional MediaPipe path implemented | Field validation of attribution and retrieval thresholds |
-| 5. Automatic spatial calibration | Goal, joint and local fallback implemented | Validate bias, pose ambiguity and camera changes on devices |
-| 6. Object tracking | Ball baseline implemented | Player association, occlusion recovery and validation on field recordings |
-| 7. Shot detection and segmentation | Stationary-ball baseline implemented | Validate contact and boundaries, distinguish fast retrieval with player context, support future rolling shots |
-| 8. 3D trajectory reconstruction | Constrained flight fit implemented | Validate collision handling, observation weights and uncertainty |
-| 9. Individual shot analytics | Geometric baseline implemented | Field validation, TCN comparison on held-out sessions and independent spin references |
-| 10. Session analytics and output | Version 1.0 implemented | Check provisional bands and reporting conventions with real sessions |
+| 1. Video ingestion | Packet recovery, variable cadence, rotation and explicit capture scaling implemented | Validate device timestamps, exports and damaged recordings |
+| 2. Goal detection | Classical ranking, corner refinement and stationary consensus implemented | Validate clutter, obstruction and competing goals on field video |
+| 3. Ball detection | YOLO11n with native center and size checks implemented | Check small-ball and blur errors on labeled images |
+| 4. Player detection and pose | Optional MediaPipe attribution and retrieval checks implemented | Validate landmark reliability and fast pickups |
+| 5. Automatic spatial calibration | Goal, joint, focal recovery and per-shot view checks implemented | Validate equipment and lens bias, drift and uncertainty |
+| 6. Object tracking | Timed association, gap recovery and offline smoothing implemented | Check identity switches and missed observations in clutter |
+| 7. Shot detection and segmentation | Stationary setups, gradual and sudden departures, repeated origins implemented | Validate contact timing, retrievals and boundaries |
+| 8. 3D trajectory reconstruction | Weighted piecewise fit and uncertainty propagation implemented | Validate collision handling and uncertainty on measured flights |
+| 9. Individual shot analytics | Geometric crossing and frame interaction implemented | Field validation, TCN comparison on held-out sessions and independent spin references |
+| 10. Session analytics and output | Analysis 1.1 with metric coverage and reasons implemented | Check provisional bands and reporting conventions with real sessions |
 | Cross-cutting | Stack and layout agreed | Version pins, licensing checks, benchmark fixtures, error handling and logging |
 
 ### Specific questions for later discussion

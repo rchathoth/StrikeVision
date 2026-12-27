@@ -170,3 +170,33 @@ def test_chroma_ellipse_with_dark_panels(ratio):
     partial = np.where((x > 0)[:, :, None], rgb, grass)
     for bad in (partial, cv2.GaussianBlur(rgb, (31, 31), 6)):
         assert measure_ball(bad, box, 0.9).diameter_px is None
+
+
+@pytest.mark.parametrize("radius", [4.5, 5.3, 6.5, 9])
+def test_small_silhouettes_require_a_sharp_complete_rim(radius):
+    y, x = np.mgrid[:80, :80]
+    center = np.array([39.6, 41.25])
+    coverage = np.clip(radius + 0.5 - np.hypot(x - center[0], y - center[1]), 0, 1)[
+        :, :, None
+    ]
+    image = (coverage * 240 + (1 - coverage) * [49, 148, 76]).astype(np.uint8)
+    proposal = center + [0.4, -0.3]
+    box = (*proposal - radius, *proposal + radius)
+    clear = measure_ball(image, box, 0.9)
+    assert clear.center == pytest.approx(center, abs=0.2)
+    assert clear.diameter_px == pytest.approx(2 * radius, abs=0.25)
+    partial = image.copy()
+    partial[x > center[0] + 0.5 * radius] = [45, 35, 40]
+    for bad in [partial, cv2.GaussianBlur(image, (0, 0), 2), cv2.blur(image, (9, 1))]:
+        candidate = measure_ball(bad, box, 0.9)
+        assert candidate.diameter_px is None
+        assert np.linalg.norm(center - candidate.center) < 1
+
+
+def test_cast_shadow_preserves_small_sharp_diameter():
+    y, x = np.mgrid[:80, :80]
+    coverage = np.clip(11.5 - np.hypot(x - 40, y - 40), 0, 1)[:, :, None]
+    background = np.where((y > 48)[:, :, None], [45, 89, 45], [74, 145, 74])
+    rgb = (coverage * 240 + (1 - coverage) * background).astype(np.uint8)
+    candidate = measure_ball(rgb, (29, 29, 51, 51), 0.8)
+    assert candidate.diameter_px == pytest.approx(22, abs=0.25)

@@ -137,6 +137,6 @@ def supported_lines(points, edges):
             distance = np.abs((pts - pts[0]) @ perpendicular(axis)) / length
             if (
                 distance.max() <= tolerance
-                and edges.coverage(pts[0], pts[-1], consistent=True) >= 0.85
+                and edges.coverage(pts[0], pts[-1], consistent=True) >= 0.80
             ):
                 yield pts[[0, -1]]

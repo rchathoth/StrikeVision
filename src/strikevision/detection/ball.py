@@ -173,6 +173,34 @@ def _fit_boundary(rgb, center, radius):
     return center + shift, 2 * r
 
 
+def _rim_check(rgb, center, diameter):
+    """Check the relative sharpness of the fitted boundary in native pixels."""
+    radius = diameter / 2
+    # A broad transition can still have a strong peak on a high-contrast
+    # silhouette. Compare its central slope to contrast over a wider band.
+    profile = _profiles(rgb, center, radius + np.array([-2, -1, 1, 2, 3]))
+    near = np.linalg.norm(profile[:, 2] - profile[:, 1], axis=1)
+    full = np.linalg.norm(profile[:, 3] - profile[:, 0], axis=1)
+    # A foreground object can replace a whole arc of a small ball. Require
+    # a consistent exterior around the rim before trusting such a short arc.
+    outer = profile[:, 4]
+    sectors = np.median(outer.reshape(8, -1, 3), axis=1)
+    background = np.median(outer, axis=0)
+    # A cast shadow or a lighter stripe of grass changes brightness while
+    # largely preserving the hue of a chromatic pitch.
+    if np.ptp(background) > 28:
+        scales = (sectors @ background) / (background @ background)
+        sectors /= np.clip(scales, 0.45, 1.55)[:, None]
+    change = np.linalg.norm(sectors - background, axis=1)
+    if max(change) > max(28, 4 * np.median(change)):
+        return False, False
+    sharp = (near >= 65) & (near > 0.7 * full)
+    if diameter < 12:
+        complete = _distributed(sharp)
+        return complete, complete
+    return True, np.median(near / np.maximum(full, 1)) > 0.65
+
+
 def measure_ball(rgb, box, confidence):
     x1, y1, x2, y2 = box
     h, w = rgb.shape[:2]
@@ -181,7 +209,7 @@ def measure_ball(rgb, box, confidence):
     diameter = None
     if min(x1, y1, w - x2, h - y2) <= 1:
         reason = "clipped"
-    elif min(width, height) < 12:
+    elif min(width, height) < 8:
         reason = "too_small"
     elif max(width, height) > 1.25 * min(width, height):
         reason = "elongated"
@@ -193,9 +221,21 @@ def measure_ball(rgb, box, confidence):
             fit = _fit_boundary(rgb, center, radius)
             reason = "circle"
         if fit is None:
-            reason = "weak_boundary"
+            reason = "too_small" if min(width, height) < 12 else "weak_boundary"
         else:
-            center, diameter = fit
+            fitted, size = fit
+            if size < 8:
+                reason = "too_small"
+            elif size < 24:
+                use_center, use_size = _rim_check(rgb, fitted, size)
+                if use_center:
+                    center = fitted
+                if use_size:
+                    diameter = size
+                else:
+                    reason = "weak_boundary"
+            else:
+                center, diameter = fit
     return BallCandidate(
         box_xyxy=box,
         confidence=confidence,

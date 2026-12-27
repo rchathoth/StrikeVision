@@ -233,3 +233,77 @@ def test_subpixel_opening_and_post_feet(tmp_path):
         [(107.5, 107.5), (531.5, 107.5), (531.5, 301.5), (107.5, 301.5)],
         atol=0.1,
     )
+
+
+@pytest.mark.parametrize(
+    "offsets", [[0, 1, 2, 3, 4, 5], [0, 0, 0, 4, 4, 4], [0, 0, 5, 5, 0, 0]]
+)
+def test_sustained_coherent_camera_motion(offsets):
+    result = consensus([sample(i, x) for i, x in enumerate(offsets)], 640, 400)
+    assert result.status == "unstable" and result.opening is None
+
+
+def test_majority_of_ambiguous_views():
+    frames = [sample(i, 0) for i in range(5)]
+    for item in frames[:3]:
+        item.detection.opening = None
+        item.detection.status = "ambiguous"
+    result = consensus(frames, 640, 400)
+    assert result.status == "ambiguous" and result.opening is None
+
+
+def test_visible_corners_survive_short_crossbar_obstruction():
+    from strikevision.detection.goal import detect_goal
+
+    rgb = np.array(scene([FRONT]))
+    rgb[100:140, 280:347] = [100, 40, 225]
+    report, _ = detect_goal(rgb)
+    assert_front(report.model_dump())
+    # A bright occluder covering a foot must not become the new ground contact.
+    rgb[230:327, 80:130] = [100, 40, 225]
+    assert detect_goal(rgb)[0].opening is None
+
+
+def test_larger_central_goal_among_competitors():
+    from strikevision.detection.goal import detect_goal
+
+    first = [(20, 245), (20, 155), (195, 155), (195, 245)]
+    second = [(235, 265), (235, 135), (515, 135), (515, 265)]
+    goal, _ = detect_goal(np.asarray(scene([first, second])))
+    assert goal.status == "candidate" and goal.candidate_count >= 2
+    assert goal.opening.top_left == pytest.approx((239, 139), abs=2)
+
+
+@pytest.mark.parametrize(
+    "angle,color", [(0, (244, 244, 244)), (8, (227, 42, 23)), (-9, (77, 170, 229))]
+)
+@pytest.mark.parametrize("style", ["paint", "support", "occlusion"])
+def test_tilted_painted_goals_with_turf_lines_and_net_supports(angle, color, style):
+    import cv2
+
+    from strikevision.detection.goal import detect_goal
+
+    rgb = np.full((400, 640, 3), [35, 142, 61], dtype=np.uint8)
+    if style == "paint":
+        cv2.line(rgb, (0, 304), (639, 304), (244, 244, 244), 9)
+    if style == "support":
+        for x in (100, 540):
+            cv2.line(rgb, (x, 120), (x + 60, 270), color, 6)
+        cv2.line(rgb, (160, 270), (600, 270), color, 6)
+        for x in range(100, 541, 12):
+            cv2.line(rgb, (x, 120), (x + 60, 270), (145, 179, 145), 1)
+    cv2.polylines(rgb, [np.array(FRONT)], False, color, 8)
+    if style == "occlusion":
+        rgb[240:350, 75:135] = [132, 55, 155]
+    rotation = cv2.getRotationMatrix2D((320, 200), angle, 1)
+    rgb = cv2.warpAffine(rgb, rotation, (640, 400), borderMode=cv2.BORDER_REPLICATE)
+    report, _ = detect_goal(rgb)
+    if style == "occlusion":
+        assert report.opening is None
+    else:
+        corners = np.array(
+            [[104.5, 124.5, 1], [535.5, 124.5, 1], [535.5, 304.5, 1], [104.5, 304.5, 1]]
+        )
+        np.testing.assert_allclose(
+            report.opening.polygon(), corners @ rotation.T, atol=2
+        )

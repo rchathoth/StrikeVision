@@ -211,3 +211,58 @@ def localize(edges, quad):
     if np.max(np.linalg.norm(result - quad, axis=1)) > 2:
         return quad
     return result
+
+
+def tube_appearance(edges, boundary, inward):
+    """Describe frame paint independently of shadow brightness."""
+    axis = unit(boundary.line[1] - boundary.line[0])
+    offset = -inward * perpendicular(axis) * (boundary.thickness or 3) / 2
+    samples = edges.colors(np.linspace(*boundary.line, 48)[5:-5] + offset)
+    color = np.median(samples, axis=0)
+    return color - color.mean(), np.mean(np.abs(samples - color))
+
+
+def obstructed_foot(edges, boundary, inward):
+    """A foreground contour continuing across both sides can mimic a post foot."""
+    if not boundary.thickness:
+        return False
+    top, base = boundary.line
+    axis = unit(base - top)
+    # Sample outside the tube so the post's own transition cannot trigger.
+    across = -inward * perpendicular(axis)
+    flanks = base + np.array([-0.4, 1.4])[:, None] * boundary.thickness * across
+    above = edges.colors(flanks - 5 * axis).astype(float)
+    below = edges.colors(flanks + 5 * axis).astype(float)
+    change = below - above
+    return (
+        np.linalg.norm(change, axis=1).min() > 65
+        and np.linalg.norm(below[0] - below[1]) < 28
+    )
+
+
+def painted_line(edges, left, right):
+    """Find a narrow stripe joining both feet, with turf on either side."""
+    if not (left.thickness and right.thickness):
+        return None
+    bases = np.array([left.line[1], right.line[1]])
+    axes = np.array([unit(post.line[1] - post.line[0]) for post in (left, right)])
+    # Sample across the entire opening. A sleeve or an advertising board can
+    # also be white, but should not continue as a thin stripe between posts.
+    offsets = np.arange(-2, 2.01, 0.1)
+    width = np.array([left.thickness, right.thickness])
+    rims = bases[:, None] + (width[:, None] * offsets)[:, :, None] * axes[:, None]
+    colors = edges.colors(np.linspace(*rims, 32)[2:-2]).astype(float)
+    ground = colors[:, [0, -1]]
+    if np.median(np.linalg.norm(ground[:, 0] - ground[:, 1], axis=1)) > 65:
+        return None
+    bright = (colors.mean(axis=2) > ground.mean(axis=(1, 2))[:, None] + 65) & (
+        np.ptp(colors, axis=2) < 28
+    )
+    strip = np.flatnonzero(bright.mean(axis=0) >= 0.8)
+    if (
+        not len(strip)
+        or np.ptp(strip) + 1 != len(strip)
+        or abs(np.median(offsets[strip])) > 1
+    ):
+        return None
+    return np.median(rims[:, strip], axis=1)

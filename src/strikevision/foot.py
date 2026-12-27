@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, ValidationError
 from .schemas import Point, ShotEvent
 
 _APPROACH_S = 0.12
+_MAX_SWING_GAP_S = 0.06
 _MIN_VISIBILITY = 0.65
 _TIME_TOLERANCE_S = 0.001
 _RETRIEVAL_WINDOW_S = 0.22
@@ -105,7 +106,7 @@ def _visible_foot(
 ) -> _Foot | None:
     ankle_px = _visible_point(ankle, width, height)
     toe_px = _visible_point(toe, width, height)
-    if ankle_px is not None and toe_px is not None:
+    if ankle_px is not None and toe_px is not None and dist(ankle_px, toe_px) >= 1:
         return _Foot(ankle_px, toe_px)
     return None
 
@@ -113,26 +114,32 @@ def _visible_foot(
 def _swing_strength(
     samples: list[tuple[float, _Foot]],
     origin: Point,
-    contact_start: float,
+    bounds: tuple[float, float],
     scale: float,
     reach: float,
 ) -> float:
+    if len(samples) < 3:
+        return 0.0
     distances = [foot.distance_to(origin) for _, foot in samples]
     near = [
         i
         for i, (time, _) in enumerate(samples)
-        if time >= contact_start and distances[i] <= 1.5 * reach
+        if bounds[0] <= time <= bounds[1] + _MAX_SWING_GAP_S
+        and distances[i] <= 1.5 * reach
     ]
     strength = 0.0
     for i in near:
-        if distances[i] > reach:
-            continue
         time, foot = samples[i]
-        if not any(0.0 < abs(time - samples[j][0]) <= 0.06 for j in near):
+        if time > bounds[1] or distances[i] > reach:
             continue
-        for j, (earlier, previous) in enumerate(samples[:i]):
+        if not any(0.0 < abs(time - samples[j][0]) <= _MAX_SWING_GAP_S for j in near):
+            continue
+        for j in range(i - 1, -1, -1):
+            earlier, previous = samples[j]
             elapsed = time - earlier
-            if not 0.025 <= elapsed <= _APPROACH_S:
+            if elapsed > _APPROACH_S or samples[j + 1][0] - earlier > _MAX_SWING_GAP_S:
+                break
+            if elapsed < 0.025:
                 continue
             closing_distance = distances[j] - distances[i]
             movement = (
@@ -186,30 +193,67 @@ def _aligned_poses(
     return relevant, None
 
 
-def infer_foot(shot: ShotEvent, poses: list[PoseFrame]) -> FootEstimate:
-    """Require a timed approach to the ball and enough visibility to compare feet."""
-    start, end = _contact_bounds(shot)
-    relevant, issue = _aligned_poses(shot, poses, start - _APPROACH_S, end)
-    if issue:
-        return FootEstimate("unknown", issue)
-    left, right = [], []
-    for pose in relevant:
+def _foot_samples(poses: list[PoseFrame], *, paired: bool):
+    feet = []
+    for pose in poses:
         lfoot = _visible_foot(pose.left_ankle, pose.left_toe, pose.width, pose.height)
         rfoot = _visible_foot(pose.right_ankle, pose.right_toe, pose.width, pose.height)
-        if lfoot is not None and rfoot is not None:
-            left.append((pose.timestamp_s, lfoot))
-            right.append((pose.timestamp_s, rfoot))
-    if len(left) < 3:
-        return FootEstimate("unknown", "insufficient_visible_pose")
+        feet.append((lfoot, rfoot))
 
+    spans = []
+    for side in zip(*feet, strict=True):
+        lengths = [dist(foot.ankle, foot.toe) for foot in side if foot is not None]
+        spans.append(median(lengths) if lengths else 0.0)
+    if not spans:
+        return [], []
+
+    def checked(foot, reference):
+        if (
+            foot is not None
+            and 0.5 * reference <= dist(foot.ankle, foot.toe) <= 2 * reference
+        ):
+            return foot
+        return None
+
+    left, right = [], []
+    for pose, (lfoot, rfoot) in zip(poses, feet, strict=True):
+        lfoot, rfoot = checked(lfoot, spans[0]), checked(rfoot, spans[1])
+        if paired and (lfoot is None or rfoot is None):
+            continue
+        if lfoot is not None:
+            left.append((pose.timestamp_s, lfoot))
+        if rfoot is not None:
+            right.append((pose.timestamp_s, rfoot))
+    return left, right
+
+
+def _foot_strengths(shot: ShotEvent, left, right):
+    if not left and not right:
+        return 0.0, 0.0
     foot_span = median(dist(foot.ankle, foot.toe) for _, foot in left + right)
     diameter = shot.setup.diameter_px if shot.setup else None
     if diameter is None or not isfinite(diameter):
         diameter = 0.0
     scale = max(5.0, diameter, foot_span)
     reach = max(5.0, 0.85 * diameter, 0.55 * foot_span)
-    left_strength = _swing_strength(left, shot.origin_px, start, scale, reach)
-    right_strength = _swing_strength(right, shot.origin_px, start, scale, reach)
+    start, _ = _contact_bounds(shot)
+    bounds = start, shot.first_motion_s + _TIME_TOLERANCE_S
+    return (
+        _swing_strength(left, shot.origin_px, bounds, scale, reach),
+        _swing_strength(right, shot.origin_px, bounds, scale, reach),
+    )
+
+
+def infer_foot(shot: ShotEvent, poses: list[PoseFrame]) -> FootEstimate:
+    """Require a timed approach to the ball and enough visibility to compare feet."""
+    start, end = _contact_bounds(shot)
+    relevant, issue = _aligned_poses(shot, poses, start - _APPROACH_S, end)
+    if issue:
+        return FootEstimate("unknown", issue)
+    left, right = _foot_samples(relevant, paired=True)
+    if len(left) < 3:
+        return FootEstimate("unknown", "insufficient_visible_pose")
+    left_strength, right_strength = _foot_strengths(shot, left, right)
     if not left_strength and not right_strength:
         return FootEstimate("unknown", "no_corroborated_foot_contact")
     if min(left_strength, right_strength) * 1.5 >= max(left_strength, right_strength):
@@ -243,6 +287,7 @@ def _carries_ball(
             or row.track_id != shot.track_id
             or row.point.source not in ("full", "crop")
             or ball is None
+            or row.point.center != ball.center
             or ball.measurement == "clipped"
             or pose is None
         ):
@@ -291,8 +336,13 @@ def is_retrieval(shot: ShotEvent, poses: list[PoseFrame]) -> bool:
         or _carries_ball(shot, aligned, "right_wrist", diameter)
     ):
         return False
-    foot = infer_foot(shot, poses)
-    return foot.reason in ("insufficient_visible_pose", "no_corroborated_foot_contact")
+    start, end = _contact_bounds(shot)
+    contact_poses, issue = _aligned_poses(shot, poses, start - _APPROACH_S, end)
+    if issue:
+        return False
+    # A single visible swing can contradict the pickup even when the other
+    # foot is occluded and anatomical attribution is unavailable.
+    return not any(_foot_strengths(shot, *_foot_samples(contact_poses, paired=False)))
 
 
 _landmarker = None
@@ -337,6 +387,8 @@ def _detect_frame(rgb: np.ndarray, index: int, timestamp: float) -> PoseFrame:
         ("left_toe", 31),
         ("right_toe", 32),
     ):
+        if landmark_index >= len(landmarks[0]):
+            continue
         landmark = landmarks[0][landmark_index]
         if (
             landmark.visibility is not None
@@ -356,8 +408,12 @@ def _detect_frame(rgb: np.ndarray, index: int, timestamp: float) -> PoseFrame:
     return pose
 
 
-def video_poses(path: Path, model: Path, shots: list[ShotEvent]) -> list[PoseFrame]:
-    """Decode once and run local Pose Landmarker only in contact windows."""
+def video_poses(
+    path: Path, model: Path, shots: list[ShotEvent], *, capture_time_scale: float = 1.0
+) -> list[PoseFrame]:
+    """Run pose detection in capture-time contact windows and retain source PTS."""
+    if not isfinite(capture_time_scale) or capture_time_scale <= 0:
+        raise ValueError("Capture time scale must be positive and finite")
     if not shots:
         return []
     if not model.is_file():
@@ -382,7 +438,7 @@ def video_poses(path: Path, model: Path, shots: list[ShotEvent]) -> list[PoseFra
     poses = []
     try:
         with (
-            closing(read_frames(path)) as frames,
+            closing(read_frames(path, fixed=False)) as frames,
             ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool,
         ):
             pool.submit(_load_landmarker, model).result()
@@ -392,11 +448,12 @@ def video_poses(path: Path, model: Path, shots: list[ShotEvent]) -> list[PoseFra
                 if frame.flags or frame.timestamp is None:
                     continue
                 timestamp = float(frame.timestamp)
-                while window is not None and timestamp > window[1]:
+                capture_time = timestamp * capture_time_scale
+                while window is not None and capture_time > window[1]:
                     window = next(remaining, None)
                 if window is None:
                     break
-                if timestamp >= window[0]:
+                if capture_time >= window[0]:
                     rgb = np.ascontiguousarray(frame.upright())
                     poses.append(
                         pool.submit(_detect_frame, rgb, frame.index, timestamp).result()

@@ -26,6 +26,10 @@ def _detect(rgb, model, confidence, size, tile_size):
     if full or tile_size is None:
         return full
 
+    return detect_tiles(detector, rgb, tile_size, confidence)
+
+
+def detect_tiles(detector, rgb, tile_size, confidence):
     from .tracking import detect_crop
 
     # Retry misses in overlapping native crops, retaining competing balls

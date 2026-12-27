@@ -1,5 +1,7 @@
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from strikevision.foot import (
@@ -147,6 +149,56 @@ def test_video_poses_requires_local_model_only_when_there_are_shots(tmp_path):
         video_poses(Path("video.mov"), model, [_shot()])
 
 
+def test_video_pose_window_uses_capture_clock_and_keeps_source_pts(
+    monkeypatch, tmp_path
+):
+    from strikevision import foot
+    from strikevision.ingestion import video
+
+    image = np.zeros((160, 240, 3), dtype=np.uint8)
+
+    def frames(path, *, fixed):
+        assert not fixed
+        for index, time in enumerate((1.6, 1.8, 2.0, 2.2, 2.4, 2.6)):
+            yield SimpleNamespace(
+                index=index,
+                timestamp=time,
+                flags=["geometry_change"] if index == 2 else [],
+                upright=lambda: image,
+            )
+
+    class Pool:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def submit(self, handler, *args):
+            return SimpleNamespace(result=lambda: handler(*args))
+
+    monkeypatch.setattr(video, "read_frames", frames)
+    monkeypatch.setattr(foot, "ProcessPoolExecutor", Pool)
+    monkeypatch.setattr(foot, "_load_landmarker", lambda model: None)
+    monkeypatch.setattr(
+        foot,
+        "_detect_frame",
+        lambda rgb, index, time: PoseFrame(
+            frame_index=index, timestamp_s=time, width=240, height=160
+        ),
+    )
+    model = tmp_path / "pose.task"
+    model.touch()
+
+    poses = video_poses(Path("video.mov"), model, [_shot()], capture_time_scale=0.5)
+
+    assert [pose.frame_index for pose in poses] == [1, 3, 4]
+    assert [pose.timestamp_s for pose in poses] == [1.8, 2.2, 2.4]
+
+
 def _retrieval(wrist="left_wrist", *, competing_foot=False):
     shot = _shot()
     poses = _poses(_SWING if competing_foot else _PLANT, _PLANT)
@@ -221,3 +273,48 @@ def test_competing_kicking_foot_prevents_retrieval_filter():
     shot, poses = _retrieval(competing_foot=True)
     assert infer_foot(shot, poses).foot == "left"
     assert not is_retrieval(shot, poses)
+
+
+def test_visible_swing_vetoes_retrieval_even_with_occluded_alternative():
+    shot, poses = _retrieval(competing_foot=True)
+    for pose in poses:
+        pose.right_toe = None
+
+    assert infer_foot(shot, poses).reason == "insufficient_visible_pose"
+    assert not is_retrieval(shot, poses)
+
+
+def test_foot_landmarks_that_collapse_near_contact_are_not_support():
+    poses = _poses(_SWING, _PLANT)
+    for pose in poses[3:]:
+        pose.left_ankle = pose.left_toe
+
+    assert infer_foot(_shot(), poses).foot == "unknown"
+
+
+def test_long_landmark_span_crossing_ball_is_not_contact():
+    poses = _poses([65] * len(_SWING), _PLANT)
+    for pose in poses[5:7]:
+        pose.left_toe.x = 123
+
+    assert infer_foot(_shot(), poses).foot == "unknown"
+
+
+def test_foot_approach_across_long_pose_occlusion_is_unknown():
+    poses = _poses(_SWING, _PLANT)
+    shot = _shot()
+    # Retain distant evidence and two plausible near samples 80 ms later.
+    poses = [poses[0], poses[8], poses[9]]
+    poses[1].left_toe.x, poses[1].left_ankle.x = 100, 89
+    poses[2].left_toe.x, poses[2].left_ankle.x = 101, 90
+
+    assert infer_foot(shot, poses).foot == "unknown"
+
+
+def test_foot_reaching_origin_after_ball_departed_is_unknown():
+    poses = _poses(_SWING, _PLANT)
+    for pose in poses:
+        pose.timestamp_s += 0.07
+        pose.frame_index += 7
+
+    assert infer_foot(_shot(), poses).foot == "unknown"

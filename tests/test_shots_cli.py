@@ -82,3 +82,50 @@ def test_segment_video(tmp_path, monkeypatch, options, model, size, enabled):
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["frame_count"] == 1
     assert calls == [(path, Path(model), size, enabled, enabled, enabled)]
+
+
+def test_small_ball_tiles_before_confirmation_keep_crop_provenance(monkeypatch):
+    import numpy as np
+
+    from strikevision.schemas import BallCandidate
+
+    class TileDetector:
+        confidence = 0.25
+
+        def detect(self, rgb, *, threshold=None):
+            # Invisible to full-frame downsampling. Two overlapping tiles
+            # include the same ball and must produce only one observation.
+            if rgb.shape[1] > 200:
+                return []
+            y, x = np.where(rgb[:, :, 0])
+            if not len(x):
+                return []
+            u, v = int(x[0]), int(y[0])
+            return [
+                BallCandidate(
+                    box_xyxy=(u - 4, v - 4, u + 4, v + 4),
+                    center=(u, v),
+                    measurement="too_small",
+                    diameter_px=None,
+                    confidence=0.8,
+                )
+            ]
+
+    rgb = np.zeros((200, 320, 3), dtype=np.uint8)
+    rgb[96, 150, 0] = 255
+    tracker = tracking.BallTracker(320, 200)
+    monkeypatch.setattr(
+        tracking, "_setup", lambda *args: (TileDetector(), tracker, None)
+    )
+
+    def observations():
+        for i in range(3):
+            yield tracking._process(
+                None, 960, rgb, i, i / 30, [], True, False, 1, tile_size=200
+            )
+
+    rows = list(tracking.confirmed(observations()))
+    assert len(rows) == 3
+    for r in rows:
+        assert r.point.source == "crop" and r.crop_attempted
+        assert r.point.center == (150, 96) and r.point.observation.diameter_px is None

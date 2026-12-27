@@ -9,6 +9,7 @@ from math import isfinite
 from random import Random
 from statistics import mean
 
+from strikevision.foot import PoseFrame, PoseLandmark, is_retrieval
 from strikevision.schemas import BallCandidate, TrackedFrame, TrackPoint
 from strikevision.segmentation import segment_shots
 
@@ -30,6 +31,7 @@ class Scenario:
     occlusion: tuple[float, float] = (0.0, 0.0)
     track_loss: tuple[float, float] = (0.0, 0.0)
     jitter_px: float = 0.2
+    hand_carry: bool = False
 
 
 SCENARIOS = (
@@ -46,6 +48,7 @@ SCENARIOS = (
         "fast_retrieval",
         (),
         lambda t: (_motion(t, speed=-13.0), _motion(t, speed=-10.0)),
+        hand_carry=True,
     ),
     Scenario("interrupted_setup", (), lambda t: (_motion(t, start=0.105), 0)),
     Scenario(
@@ -134,6 +137,28 @@ def generate(
         index += 1
 
 
+def _poses(scenario: Scenario, rows, diameter: float, rng: Random) -> list[PoseFrame]:
+    if not scenario.hand_carry:
+        return []
+    poses = []
+    for row in rows:
+        x, y = scenario.position(row.timestamp_s)
+        poses.append(
+            PoseFrame(
+                frame_index=row.frame_index,
+                timestamp_s=row.timestamp_s,
+                width=row.width,
+                height=row.height,
+                left_wrist=PoseLandmark(
+                    x=720 + diameter * (x + 0.2) + rng.gauss(0, 0.2),
+                    y=510 + diameter * (y - 0.3) + rng.gauss(0, 0.2),
+                    visibility=0.95,
+                ),
+            )
+        )
+    return poses
+
+
 def match_contacts(
     truth: tuple[float, ...],
     predictions: list[float],
@@ -209,22 +234,46 @@ def _metrics(truth: int, predicted: int, errors_s: Sequence[float]) -> dict:
 def evaluate(seed: int = 701, tolerance_s: float = _TOLERANCE_S) -> dict:
     cases = {}
     all_errors = []
+    assisted_errors = []
     total_contacts = total_predictions = 0
+    all_brackets = []
+    assisted_predictions = 0
     for scenario in SCENARIOS:
         trials = []
         case_errors = []
+        case_assisted_errors = []
+        case_brackets = []
         for fps, diameter in product((30, 60, 120), (8, 20, 36)):
-            rng = Random(f"{seed}/{scenario.name}/{fps}/{diameter}")
-            report = segment_shots(generate(scenario, fps, diameter, rng))
+            key = f"{seed}/{scenario.name}/{fps}/{diameter}"
+            rows = list(generate(scenario, fps, diameter, Random(key)))
+            report = segment_shots(rows)
             predictions = [shot.contact_s for shot in report.shots]
-            errors = match_contacts(scenario.contacts, predictions, tolerance_s)
+            matches = match_contact_indices(scenario.contacts, predictions, tolerance_s)
+            errors = [predictions[j] - scenario.contacts[i] for i, j in matches]
+            brackets = [
+                report.shots[j].last_rest_s
+                <= scenario.contacts[i]
+                <= report.shots[j].first_motion_s
+                for i, j in matches
+            ]
+            poses = _poses(scenario, rows, diameter, Random(f"{key}/pose"))
+            assisted = [
+                shot.contact_s
+                for shot in report.shots
+                if not poses or not is_retrieval(shot, poses)
+            ]
+            pose_errors = match_contacts(scenario.contacts, assisted, tolerance_s)
             case_errors.extend(errors)
+            case_assisted_errors.extend(pose_errors)
+            case_brackets.extend(brackets)
             trials.append(
                 {
                     "fps": fps,
                     "diameter_px": diameter,
                     "truth_s": scenario.contacts,
                     "predicted_s": predictions,
+                    "pose_assisted_s": assisted,
+                    "bracket_coverage": mean(brackets) if brackets else None,
                     **_metrics(len(scenario.contacts), len(predictions), errors),
                 }
             )
@@ -232,15 +281,28 @@ def evaluate(seed: int = 701, tolerance_s: float = _TOLERANCE_S) -> dict:
         predicted = sum(trial["predictions"] for trial in trials)
         cases[scenario.name] = {
             **_metrics(contacts, predicted, case_errors),
+            "pose_assisted": _metrics(
+                contacts,
+                sum(len(row["pose_assisted_s"]) for row in trials),
+                case_assisted_errors,
+            ),
+            "bracket_coverage": mean(case_brackets) if case_brackets else None,
             "trials": trials,
         }
         all_errors.extend(case_errors)
+        assisted_errors.extend(case_assisted_errors)
+        all_brackets.extend(case_brackets)
+        assisted_predictions += cases[scenario.name]["pose_assisted"]["predictions"]
         total_contacts += contacts
         total_predictions += predicted
     return {
         "seed": seed,
         "tolerance_s": tolerance_s,
         "overall": _metrics(total_contacts, total_predictions, all_errors),
+        "pose_assisted": _metrics(
+            total_contacts, assisted_predictions, assisted_errors
+        ),
+        "bracket_coverage": mean(all_brackets) if all_brackets else None,
         "cases": cases,
     }
 

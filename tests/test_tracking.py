@@ -41,7 +41,7 @@ def test_motion_association_and_expiry():
     assert tracker.track_id == 2
 
 
-@pytest.mark.parametrize("time", [None, 0.08, 0.01])
+@pytest.mark.parametrize("time", [None, 0.08, 0.01, float("nan"), float("inf")])
 def test_bad_timing_breaks_track(time):
     tracker = seed()
     assert tracker.step(time, [candidate()]).source == "missing"
@@ -197,3 +197,86 @@ def test_sudden_departure_keeps_association_through_a_short_gap():
     point = tracker.step(29 / 60, [candidate(196)])
     assert point.source == "full"
     assert tracker.track_id == track_id
+
+
+def test_acceleration_reacquisition_needs_a_second_detection():
+    tracker = BallTracker(800, 600)
+    observations = []
+    for i in range(34):
+        x = 100 + 0.8 * max(0, i - 23) ** 2
+        proposals = [] if 26 <= i < 32 else [candidate(x)]
+        observations.append(tracker.step(i / 60, proposals))
+
+    assert tracker.track_id == 1
+    assert observations[32].source == "predicted"
+    assert observations[32].observation is None
+    assert observations[33].source == "full"
+    assert observations[33].center == pytest.approx((180, 100))
+
+
+def test_rebound_after_gap_keeps_a_track_when_motion_changes():
+    tracker = BallTracker(640, 480)
+    for i in range(18):
+        tracker.step(i / 60, [candidate(100 + 8 * i)])
+    track_id = tracker.track_id
+    for i in range(18, 23):
+        tracker.step(i / 60, [])
+    assert tracker.step(23 / 60, [candidate(210)]).source == "predicted"
+    point = tracker.step(24 / 60, [candidate(202)])
+    assert point.source == "full"
+    assert point.center == (202, 100)
+    assert tracker.track_id == track_id
+    assert tracker.velocity[0] < 0
+
+
+def test_confirmed_recovery_keeps_crop_provenance():
+    tracker = BallTracker(640, 480)
+    for i in range(18):
+        tracker.step(i / 60, [candidate(100 + 8 * i)])
+    for i in range(18, 23):
+        tracker.step(i / 60, [])
+    early, later = candidate(210), candidate(202)
+
+    first = tracker.step(23 / 60, [], lambda box: [early])
+    second = tracker.step(24 / 60, [], lambda box: [later])
+
+    assert first.source == "predicted"
+    assert first.observation is None
+    assert second.source == "crop"
+    assert second.observation == later
+    assert second.center == later.center
+
+
+def test_similarly_plausible_detections_do_not_become_observations():
+    tracker = seed()
+    x, y = tracker.state[:2]
+    dx, dy = tracker.velocity * 0.04
+    candidates = [candidate(x + dx, y + dy - 6), candidate(x + dx, y + dy + 6)]
+    point = tracker.step(0.12, candidates)
+    assert point.source == "predicted"
+    assert point.observation is None
+
+
+def test_blur_does_not_enlarge_the_association_scale():
+    tracker = seed()
+    blurred = candidate(115).model_copy(
+        update={"measurement": "elongated", "box_xyxy": (75, 90, 155, 110)}
+    )
+    assert tracker.step(0.12, [blurred]).observation == blurred
+    assert tracker.step(0.16, [candidate(120)]).source == "full"
+    assert tracker.track_id == 1
+
+
+def test_reverse_pass_uses_capture_time_without_rewriting_source_timestamps():
+    from strikevision.tracking.backward import smooth_gaps
+
+    rows = list(_gap_rows([100, 110, 120, 130, 140]))
+    for row in rows:
+        row.timestamp_s *= 6
+    expected = [row.timestamp_s for row in rows]
+
+    result = list(smooth_gaps(rows, capture_time_scale=1 / 6))
+
+    assert [row.timestamp_s for row in result] == expected
+    assert result[1].point.source == "bidirectional"
+    assert result[1].point.observation is None

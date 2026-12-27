@@ -237,3 +237,28 @@ def test_continuous_motion_is_bounded_and_does_not_retrigger():
     (shot,) = segment_shots(_frames(positions, fps=30)).shots
     assert shot.end_reason == "time_limit"
     assert shot.last_observed_s - shot.first_motion_s == pytest.approx(4)
+
+
+@pytest.mark.parametrize("fps", [30, 60, 120])
+def test_gradual_launch_recovers_the_stationary_departure_time(fps):
+    departure = 0.537
+    positions = [
+        SETUP_X + 32 * DIAMETER * max(0, i / fps - departure) ** 2
+        for i in range(round(0.9 * fps))
+    ]
+
+    (shot,) = segment_shots(_frames(positions, fps)).shots
+
+    assert shot.last_rest_s <= departure <= shot.first_motion_s
+    assert abs(shot.contact_s - departure) <= 0.5 / fps
+    assert shot.setup.center == (SETUP_X, 200)
+    assert shot.observations[0].frame_index == shot.first_motion_frame
+    assert len(shot.observations) > 3
+
+
+def test_existing_rolling_motion_does_not_use_an_old_stationary_setup():
+    positions = [SETUP_X] * 30 + [SETUP_X + i for i in range(1, 31)]
+    start = positions[-1]
+    positions += [start + i * DIAMETER / 3 for i in range(1, 31)]
+
+    assert not segment_shots(_frames(positions)).shots
